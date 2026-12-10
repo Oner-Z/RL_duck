@@ -1,9 +1,9 @@
 """把小鸭子的 mjlab 任务包成课程用的薄接口。
 
-这是整个 code/ 目录里**唯一与机器人有关**的文件。物理、观测、奖励、终止条件全在
-`mjlab_microduck` 里（那是 pyproject 钉了 commit 的依赖），这里只做三件事：按 `TASK`
-从 mjlab 的任务注册表取出环境配置、把并行环境数定下来、把 mjlab 按组返回的观测拆成
-actor 和 critic 各自那一份。三个训练版本共用本文件，对照时环境完全一致。
+这是整个 code/ 目录里**唯一与机器人有关**的文件。物理、观测、基础奖励、终止条件来自
+`mjlab_microduck`（pyproject 钉了 commit 的依赖）。这里按 `TASK` 取环境配置、设置
+并行环境数、补充前滚翻末段的起身与站稳奖励，再把观测拆成 actor 和 critic 各自那一份。
+三个训练版本共用本文件，对照时环境完全一致。
 
 **换任务只改 `TASK` 那一行。** 注册表里 33 个任务（13 个平地主任务 + 碎石地与带齿隙孪生）
 共用同一份训练代码，这正是第 8 节要证明的事。
@@ -20,8 +20,10 @@ from typing import Any
 # "什么时候注册的" 这件事在代码里看得见。
 import mjlab_microduck.tasks  # noqa: F401
 import torch
-from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnv
+from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
+from mjlab.managers import RewardTermCfg
 from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg
+from mjlab_microduck.tasks import mdp as microduck_mdp
 
 # 从 paths 转出口：`result_base` 本身不碰仿真器，住在 paths.py 里让**收件**
 # 能在没装仿真器的机器上跑；这里再导一次，是为了 `from env import result_base`
@@ -110,6 +112,113 @@ def task_symmetry_cfg(task: str = TASK) -> dict | None:
     return getattr(load_rl_cfg(task).algorithm, "symmetry_cfg", None)
 
 
+def _roulade_height_blend(
+    env: ManagerBasedRlEnv, height_low: float, height_high: float,
+) -> torch.Tensor:
+    """按躯干相对地面的高度平滑启用约束，不依赖环境在世界中的高度。"""
+    robot = env.scene["robot"]
+    height = robot.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    t = ((height - height_low) / (height_high - height_low)).clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def roulade_upright_at_height(
+    env: ManagerBasedRlEnv, gate_lo: float, gate_hi: float,
+    height_low: float, height_high: float,
+) -> torch.Tensor:
+    """翻滚末段的直立奖励随站立高度启用，避免低坐姿持续收分。"""
+    upright = microduck_mdp.roulade_upright_after_roll(env, gate_lo, gate_hi)
+    return upright * _roulade_height_blend(env, height_low, height_high)
+
+
+def roulade_height_shortfall(
+    env: ManagerBasedRlEnv, target_height: float, height_scale: float,
+    gate_lo: float, gate_hi: float,
+) -> torch.Tensor:
+    """返回负的归一化高度缺口；正权重扣分，满门限时缺口 6 cm 扣满一档。
+
+    先截断高度缺口，再乘完成门限，使门限内的惩罚按同一比例渐变。
+    达到站立高度后为零；继续翻倒不会关掉累计转角已开启的门限。
+    """
+    robot = env.scene["robot"]
+    microduck_mdp._update_roulade_accum(env, robot)
+    gate = microduck_mdp._roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+    height = robot.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+    shortfall = ((target_height - height) / height_scale).clamp(0.0, 1.0)
+    return -shortfall * gate
+
+
+def roulade_neck_return_cost(
+    env: ManagerBasedRlEnv, gate_lo: float, gate_hi: float,
+    height_low: float, height_high: float,
+) -> torch.Tensor:
+    """翻滚后接近站立时，返回头颈偏离默认站立姿态的平方误差。
+
+    翻滚时允许收头，低处起身时允许用头部配合重心；接近站立再回正。
+    复用已锁定依赖中的内部接口，累计转角在同一控制步只更新一次。
+    代价为非负数，注册时使用负权重。
+    """
+    robot = env.scene["robot"]
+    microduck_mdp._update_roulade_accum(env, robot)
+    gate = microduck_mdp._roulade_completion_gate(
+        env, gate_lo, gate_hi, require_head=True,
+    )
+    # default_joint_pos 中的头颈俯仰角约为 0.3491 rad，不能把目标写成全零。
+    return gate * _roulade_height_blend(env, height_low, height_high) * microduck_mdp.neck_joint_pos_l2(env)
+
+
+def roulade_stable_standing(
+    env: ManagerBasedRlEnv, target_height: float, height_std: float, upright_std: float,
+    gate_lo: float, gate_hi: float, sensor_name: str,
+    lin_vel_std: float = 0.15, ang_vel_std: float = 1.0, neck_std: float = 0.5,
+) -> torch.Tensor:
+    """翻完后站到目标高度、双脚着地、头颈回正且身体稳定时持续给分。"""
+    standing = microduck_mdp.roulade_landing_sharp(
+        env, target_height, height_std, upright_std, gate_lo, gate_hi,
+    )
+    robot = env.scene["robot"]
+    found = env.scene.sensors[sensor_name].data.found
+    both_feet = (found.reshape(env.num_envs, -1) > 0).all(dim=-1)
+    speed_cost = (
+        robot.data.root_link_lin_vel_w.square().sum(dim=-1) / lin_vel_std**2
+        + robot.data.root_link_ang_vel_b.square().sum(dim=-1) / ang_vel_std**2
+    )
+    neck_cost = microduck_mdp.neck_joint_pos_l2(env) / neck_std**2
+    return standing * both_feet * torch.exp(-speed_cost - neck_cost)
+
+
+def configure_roulade_rewards(cfg: ManagerBasedRlEnvCfg, task: str) -> None:
+    """补全前滚翻的起身、头颈回正和站稳奖励，门限沿用任务的落地奖励。"""
+    if task != "Mjlab-Roulade-Flat-MicroDuck":
+        return
+    landing = cfg.rewards["roulade_landing_composite"].params
+    gates = {"gate_lo": landing["gate_lo"], "gate_hi": landing["gate_hi"]}
+    target_height = landing["target_height"]
+    cfg.rewards["roulade_upright_after_roll"] = RewardTermCfg(
+        func=roulade_upright_at_height,
+        weight=1.5,
+        params={**gates, "height_low": 0.06, "height_high": target_height - 0.005},
+    )
+    cfg.rewards["roulade_stand_tax"] = RewardTermCfg(
+        func=roulade_height_shortfall,
+        weight=2.0,  # 函数返回负值；缺口达 6 cm 时满门限扣 2，而不是原来的 0.3。
+        params={**gates, "target_height": target_height, "height_scale": 0.06},
+    )
+    cfg.rewards["roulade_rise_velocity"].weight = 1.5
+    cfg.rewards["roulade_neck_return"] = RewardTermCfg(
+        func=roulade_neck_return_cost,
+        weight=-1.0,
+        params={**gates, "height_low": 0.09, "height_high": target_height - 0.005},
+    )
+    # 严格落地层已有高度与姿态尺度；新增项在此基础上要求接触和低速。
+    sharp = cfg.rewards["roulade_landing_sharp"].params
+    cfg.rewards["roulade_stable_standing"] = RewardTermCfg(
+        func=roulade_stable_standing,
+        weight=2.0,
+        params={**sharp, "sensor_name": "feet_ground_contact"},
+    )
+
+
 def split_actor_critic_obs(obs):
     """把 mjlab 按组返回的观测拆成 actor 那份和 critic 那份。
 
@@ -175,6 +284,7 @@ class DuckEnv:
                 "要对准一个指定的点就传 camera_origin='world'；要跟着机器人就用 'asset_root' 并去掉 lookat。"
             )
         cfg = load_env_cfg(task)
+        configure_roulade_rewards(cfg, task)
         cfg.scene.num_envs = num_envs
         cfg.seed = seed
         # 环境之间的摆放间距。每个环境是一份独立的物理世界，间距只影响画面上的偏移

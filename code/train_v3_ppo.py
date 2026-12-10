@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import importlib
 import json
 import os
@@ -179,7 +180,7 @@ def resolve_mirror_function(symmetry_cfg, obs_dim=None, action_dim=None):
     return mirror_function, float(symmetry_cfg["mirror_loss_coeff"])
 
 
-def save_checkpoint(path, model, optimizer, iteration, training_settings):
+def save_checkpoint(path, model, optimizer, iteration, training_settings, env_steps=None):
     """存一份可续训、也可直接拿去评测的权重。
 
     优化器状态与 `training_settings` 一起存下来，评测脚本才能凭 checkpoint 自己重建
@@ -199,8 +200,11 @@ def save_checkpoint(path, model, optimizer, iteration, training_settings):
         optimizer: 当前优化器。
         iteration: 当前是第几次迭代。
         training_settings: 上面列出的那些设置，一并写进文件（不含优化侧超参）。
+        env_steps: 环境实际走过的控制步数，用于精确恢复课程表。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    if env_steps is not None:
+        training_settings = {**training_settings, "env_steps": int(env_steps)}
     torch.save(
         {
             "iteration": iteration,
@@ -246,6 +250,10 @@ class DuckRolloutDataset(IterableDataset):
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
         rollout = self.sample_rollout()
         yield from self.iter_mini_batches(rollout)
+
+    def __len__(self) -> int:
+        """告知 Lightning 每轮的 batch 数，避免探测长度时提前采样又丢弃 rollout。"""
+        return self.num_learning_epochs * self.num_mini_batches
 
     def sample_rollout(self):
         """用当前策略采一段轨迹，并记下旧策略的对数概率与分布参数。
@@ -391,11 +399,14 @@ class DuckLightningPPO(L.LightningModule):
     """只负责一个 minibatch 的 PPO loss、记录与保存；更新循环交给 Lightning。"""
 
     def __init__(self, model, run_name, max_iterations, save_interval, checkpoint_dir,
-                 training_settings, wandb_project, wandb_mode, symmetry_cfg=None):
+                 training_settings, wandb_project, wandb_mode, symmetry_cfg=None,
+                 start_iteration=0, optimizer_state=None):
         super().__init__()
         self.model = model
         self.run_name = run_name
         self.max_iterations = max_iterations
+        self.start_iteration = start_iteration
+        self.optimizer_state = optimizer_state
         self.save_interval = save_interval
         self.checkpoint_dir = checkpoint_dir
         self.training_settings = training_settings
@@ -448,6 +459,11 @@ class DuckLightningPPO(L.LightningModule):
             Adam 优化器。
         """
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate)
+        if self.optimizer_state is not None:
+            # 在 Lightning 把模型移到训练设备后恢复，Adam 的动量也会跟随参数设备。
+            self.optimizer.load_state_dict(self.optimizer_state)
+            self.optimizer_state = None
+            self.latest_lr = self.optimizer.param_groups[0]["lr"]
         return self.optimizer
 
     def on_train_epoch_start(self):
@@ -499,7 +515,7 @@ class DuckLightningPPO(L.LightningModule):
 
     def on_train_epoch_end(self):
         """把本轮各 minibatch 的指标平均后上报，并按需存盘。"""
-        iteration = self.current_epoch + 1
+        iteration = self.start_iteration + self.current_epoch + 1
         # 存盘的判据只看迭代号，不受「这一轮有没有指标」影响。
         # 先前 `if not self.epoch_records: return` 挡在存盘前面：万一最后一轮没产出
         # 记录，最终 checkpoint 就不存了，而 run_training 返回一条死路径 ——
@@ -509,7 +525,8 @@ class DuckLightningPPO(L.LightningModule):
         if iteration % self.save_interval == 0 or iteration == self.max_iterations:
             self.latest_checkpoint = self.checkpoint_dir / f"model_{iteration}.pt"
             save_checkpoint(self.latest_checkpoint, self.model, self.optimizer, iteration,
-                            self.training_settings)
+                            self.training_settings,
+                            env_steps=self.trainer.datamodule.env.unwrapped.common_step_counter)
         if not self.epoch_records:
             return
         metrics = {
@@ -635,13 +652,14 @@ class DuckLightningPPO(L.LightningModule):
 
 
 def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_interval, device,
-                 seed=1, checkpoint_dir=None, wandb_project="rl_duck", wandb_mode="offline"):
+                 seed=1, checkpoint_dir=None, wandb_project="rl_duck", wandb_mode="offline",
+                 resume=None):
     """起一次完整训练：建环境、建模型、交给 Trainer 跑完。
 
     Args:
         run_name: 本次训练的名字，用作权重目录名与 W&B run 名。
         num_envs: 并行环境数。
-        max_iterations: 训练迭代次数，一次迭代 = 采一段 rollout + 更新。
+        max_iterations: 目标总迭代数（包含续训前的迭代），一次迭代 = 采样 + 更新。
         num_steps_per_env: 每个环境每轮采多少步。
         save_interval: 每多少次迭代存一次权重。
         device: 仿真与训练所在设备。
@@ -649,19 +667,73 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         checkpoint_dir: 权重目录，给 None 时按 run_name 自动拼。
         wandb_project: W&B 项目名。
         wandb_mode: W&B 模式，离线跑改成 offline 即可。
+        resume: 本仓 PPO checkpoint 路径；恢复网络、归一化、Adam 与课程表进度。
 
     Returns:
         最后一次存盘的 checkpoint 路径。
     """
-    checkpoint_dir = checkpoint_dir or default_checkpoint_root(run_name)
+    checkpoint_dir = Path(checkpoint_dir or default_checkpoint_root(run_name)).expanduser().resolve()
+    print(f"权重与训练日志保存到：{checkpoint_dir}", flush=True)
     gamma, lam = 0.99, 0.95
     num_learning_epochs, num_mini_batches = 5, 4
+    resume_data = None
+    resume_path = None
+    start_iteration = 0
+    resume_env_steps = 0
+    if resume is not None:
+        resume_path = Path(resume).expanduser().resolve()
+        resume_data = torch.load(resume_path, map_location="cpu", weights_only=False)
+        previous = resume_data["training_settings"]
+        if "num_learning_epochs" not in previous or "num_mini_batches" not in previous:
+            raise ValueError("--resume 仅支持本仓 train_v3_ppo.py 生成的 PPO checkpoint。")
+        start_iteration = int(resume_data["iteration"])
+        if not 0 < start_iteration < max_iterations:
+            raise ValueError(
+                f"checkpoint 迭代数为 {start_iteration}，目标总迭代数为 {max_iterations}；"
+                "续训要求目标总迭代数大于 checkpoint 的正迭代数。"
+            )
+        if previous.get("task") and previous["task"] != TASK:
+            raise ValueError(
+                f"续训任务不匹配：checkpoint 是 {previous['task']}，当前是 {TASK}。"
+                "请用 RL_DUCK_TASK 选择原任务。"
+            )
+        if previous.get("num_steps_per_env") != num_steps_per_env:
+            raise ValueError("续训必须保持 num_steps_per_env 不变；改变采样长度请另开实验。")
+        if not previous.get("task"):
+            print(f"旧 checkpoint 没有 task 字段，请确认原任务为 {TASK}。", flush=True)
+        gamma, lam = previous["gamma"], previous["lam"]
+        num_learning_epochs = previous["num_learning_epochs"]
+        num_mini_batches = previous["num_mini_batches"]
+        if "env_steps" in previous:
+            resume_env_steps = int(previous["env_steps"])
+        else:
+            # 旧版未声明 Dataset 长度，Lightning 会额外采样；迭代数 × 24 会低估。
+            # 每走一步，归一化计数增加训练时的 num_envs，可据此恢复实际控制步数。
+            previous_num_envs = int(previous.get("num_envs", 0))
+            sample_count = float(resume_data["actor_critic"]["actor_count"].item())
+            if previous_num_envs <= 0 or sample_count <= 0:
+                raise ValueError("旧 checkpoint 缺少有效的 num_envs 或归一化样本数，无法恢复课程表。")
+            resume_env_steps = round(sample_count / previous_num_envs)
+        if resume_env_steps <= 0:
+            raise ValueError("checkpoint 的环境步数必须为正，无法恢复课程表。")
+        print(
+            f"从 {resume_path} 的第 {start_iteration} 次迭代继续，"
+            f"再训练 {max_iterations - start_iteration} 次，到第 {max_iterations} 次；"
+            f"课程表恢复到第 {resume_env_steps} 环境步。",
+            flush=True,
+        )
 
     torch.manual_seed(seed)
     env = DuckEnv(num_envs=num_envs, device=device, seed=seed)
+    if resume_data is not None:
+        # 必须在 reset 前对齐，奖励权重和初始姿态分布才会从正确档位开始。
+        env.set_curriculum_step(resume_env_steps)
     env.reset()
     policy = ActorCritic(obs_dim=env.obs_dim, critic_obs_dim=env.critic_obs_dim, action_dim=env.action_dim)
     policy.to(env.device)
+    if resume_data is not None:
+        # state_dict 也包含 running normalization，不只 actor/critic 的网络权重。
+        policy.load_state_dict(resume_data["actor_critic"])
 
     # 对称性只有任务自己知道要不要（33 个任务里只有前滚翻要），所以问注册表。
     symmetry_cfg = task_symmetry_cfg(env.task)
@@ -675,14 +747,18 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         "obs_dim": env.obs_dim, "critic_obs_dim": env.critic_obs_dim, "action_dim": env.action_dim,
         "task": env.task, "symmetry": symmetry_cfg,
     }
+    if resume_path is not None:
+        training_settings.update(resume_from=str(resume_path), start_iteration=start_iteration)
 
     data = DuckData(env, policy, num_steps_per_env, gamma, lam, num_learning_epochs, num_mini_batches)
     model = DuckLightningPPO(policy, run_name, max_iterations, save_interval, checkpoint_dir,
-                               training_settings, wandb_project, wandb_mode, symmetry_cfg)
+                               training_settings, wandb_project, wandb_mode, symmetry_cfg,
+                               start_iteration=start_iteration,
+                               optimizer_state=resume_data["optimizer"] if resume_data is not None else None)
     trainer = L.Trainer(
         accelerator="gpu" if device != "cpu" and torch.cuda.is_available() else "cpu",
         devices=1,
-        max_epochs=max_iterations,
+        max_epochs=max_iterations - start_iteration,
         reload_dataloaders_every_n_epochs=1,
         gradient_clip_val=1.0,
         enable_checkpointing=False,
@@ -691,13 +767,22 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         enable_progress_bar=True,
         log_every_n_steps=1,
     )
-    trainer.fit(model, data)
+    try:
+        trainer.fit(model, data)
+    finally:
+        env.close()
     return model.latest_checkpoint
 
 
 def main():
     """按课堂预算跑一次完整 PPO 训练。"""
-    run_training(
+    parser = argparse.ArgumentParser(description="训练小鸭子 PPO 策略，支持从 checkpoint 续训")
+    parser.add_argument("--save-dir", type=Path, help="权重与日志保存目录（直接写入此目录）")
+    parser.add_argument("--resume", type=Path, help="从已有 PPO model_*.pt 继续训练")
+    args = parser.parse_args()
+    checkpoint = run_training(
+        checkpoint_dir=args.save_dir,
+        resume=args.resume,
         run_name=f"{task_slug()}-ppo",
         num_envs=NUM_ENVS,
         seed=SEED,
@@ -711,6 +796,7 @@ def main():
         wandb_project="rl_duck",
         wandb_mode="offline",
     )
+    print(f"训练完成，最后保存的权重：{checkpoint}")
 
 
 if __name__ == "__main__":

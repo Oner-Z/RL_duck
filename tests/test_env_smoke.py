@@ -64,6 +64,19 @@ def test_task_slug_is_a_pure_function_of_task():
     assert duck_env.task_slug("Mjlab-StandUp-Flat-MicroDuck") == "standup-flat"
 
 
+def test_velocity_walking_head_target_is_stable():
+    """速度行走不应给头部随机目标，且应注册两项抑制甩头的惩罚。"""
+    from mjlab.tasks.registry import load_env_cfg
+
+    task = "Mjlab-Velocity-Flat-MicroDuck"
+    cfg = load_env_cfg(task)
+    duck_env.configure_stable_walking_head(cfg, task)
+    assert cfg.commands["head_pose"].ranges == ((0.0, 0.0),) * 4
+    assert "head_pose_range" not in cfg.curriculum
+    assert cfg.rewards["neck_action_rate_l2"].weight == pytest.approx(-0.25)
+    assert cfg.rewards["neck_joint_vel_l2"].weight == pytest.approx(-0.01)
+
+
 def test_unknown_task_fails_loudly():
     """任务名写错要当场报错，不许悄悄回落到默认任务。"""
     with pytest.raises(ValueError, match="未注册的任务"):
@@ -203,6 +216,49 @@ def test_mirror_loss_vanishes_exactly_for_an_equivariant_policy(tmp_path):
     mixed = _mirror_loss_of(_MIXED_SLICE, tmp_path)
     assert equivariant < 1e-10, f"等变策略的镜像损失应当是 0，实得 {equivariant}"
     assert mixed > 0.1, f"不等变策略的镜像损失应当明显大于 0，实得 {mixed}"
+
+
+@needs_cuda
+@pytest.mark.parametrize("speed", [0.3, -0.3])
+def test_fixed_velocity_keeps_body_direction_and_survives_resampling(monkeypatch, speed):
+    """正向演示必须给出机体 +x；随机站立/转向分支不能覆盖固定指令。"""
+    monkeypatch.setenv("RL_DUCK_FORCE_CMD", f"lin_vel_x={speed},lin_vel_y=0,ang_vel_z=0")
+    e = duck_env.DuckEnv(num_envs=8, device="cuda:0", seed=1,
+                         task="Mjlab-Velocity-Flat-MicroDuck")
+    try:
+        import mujoco
+        import numpy as np
+
+        # 使用嘴尖 site 验证物理前方，不依赖相机视线（相机恰好朝相反方向）。
+        model = e.unwrapped.sim.mj_model
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        mouth = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "robot/mouth_tip")
+        imu = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "robot/imu")
+        assert mouth >= 0
+        assert imu >= 0
+        body_x = data.site_xmat[imu].reshape(3, 3)[:, 0]
+        assert np.dot(data.site_xpos[mouth] - data.site_xpos[imu], body_x) > 0.05
+
+        expected = torch.tensor([speed, 0.0, 0.0], device=e.device).expand(8, -1)
+        for _ in range(3):
+            obs, _ = e.reset()
+            torch.testing.assert_close(e.unwrapped.command_manager.get_command("twist"), expected)
+            torch.testing.assert_close(obs[:, 48:51], expected)
+    finally:
+        e.close()
+
+
+def test_legacy_face_forward_checkpoint_uses_body_commands():
+    """旧包装同时翻转观测和奖励，旧权重仍可接收标准机体速度。"""
+    from types import SimpleNamespace
+
+    from rollout import check_task_match
+
+    task = "Mjlab-Velocity-Flat-MicroDuck"
+    for legacy_flag in (False, True):
+        check_task_match(SimpleNamespace(task=task),
+                         {"task": task, "face_forward": legacy_flag}, "model_600.pt")
 
 
 @needs_cuda

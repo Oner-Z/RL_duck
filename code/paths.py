@@ -7,8 +7,17 @@
 """
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
+
+
+def training_checkpoint_dir() -> Path | None:
+    """解析训练入口的 --save-dir；指定目录直接存 model_*.pt，不再追加训练名。"""
+    parser = argparse.ArgumentParser(description="训练小鸭子策略")
+    parser.add_argument("--save-dir", type=Path, help="权重与日志保存目录（直接写入此目录）")
+    args = parser.parse_args()
+    return args.save_dir.expanduser().resolve() if args.save_dir is not None else None
 
 
 def result_base() -> Path:

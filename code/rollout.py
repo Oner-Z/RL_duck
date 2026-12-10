@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from env import MAX_ITERATIONS, DuckEnv, result_base, task_slug
+from env import MAX_ITERATIONS, TASK, DuckEnv, result_base, task_slug
 from model import ActorCritic
 
 
@@ -87,6 +87,8 @@ def check_task_match(env, settings, checkpoint) -> None:
     Raises:
         SystemExit: checkpoint 存了 task 且与当前任务不一致。
     """
+    # 旧 checkpoint 的 face_forward 只描述采样指令的翻转；当时观测与奖励同步
+    # 翻转，策略学到的仍是机体速度指令。因此这些权重可直接在机体坐标下使用。
     trained_task = settings.get("task")
     if not trained_task:
         print(f"⚠ {Path(checkpoint).name} 里没存 task 字段（早于该字段的老权重）——"
@@ -107,8 +109,8 @@ def align_curriculum(env, iteration, settings) -> int:
     于是起身那档评测时"仰躺"这种初始姿态的概率是 0（它要到第 600 迭代才开始出现），
     各惩罚项也停在最轻的一档。数字照样出、图照样渲、脚本照样退 0。
 
-    档位不用另存一个字段：每次迭代恰好推进 `num_steps_per_env` 个环境步，
-    所以第 N 档权重对应 N × num_steps_per_env 步，从 checkpoint 里已有的两个字段就能算。
+    优先用 PPO 新权重保存的实际环境步数 `env_steps`；旧权重则按迭代数 × 每轮步数
+    对齐。旧版 Lightning 曾额外采样，只有迭代号时，这个历史口径可能低估实际进度。
 
     Args:
         env: 已建好、**还没 reset** 的 `DuckEnv`。
@@ -132,9 +134,11 @@ def align_curriculum(env, iteration, settings) -> int:
             "至少有一个缺失或非正。评测必须知道这份权重训到了课程表的哪一档 —— "
             "按第 0 档跑会系统性地把任务测简单，而且不报错。"
         )
-    step = iteration * steps_per_iter
+    step = int(settings.get("env_steps", iteration * steps_per_iter))
+    if step <= 0:
+        raise RuntimeError(f"课程表对不齐：checkpoint 的 env_steps={step} 必须为正。")
     env.set_curriculum_step(step)
-    print(f"课程表对齐到第 {step} 环境步（迭代 {iteration} × 每轮 {steps_per_iter} 步）。")
+    print(f"课程表对齐到第 {step} 环境步（checkpoint 迭代 {iteration}）。")
     return step
 
 
@@ -146,7 +150,8 @@ def _recorded_frame(frame) -> np.ndarray:
     return frame
 
 
-def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0", seed=1):
+def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0", seed=1,
+                *, output_path=None, demo_forward=False):
     """跑一段确定性 rollout，落盘评测摘要与视频。
 
     动作取 `act_inference`（分布均值）而不是采样，评测成绩才不掺探索噪声。
@@ -158,20 +163,28 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
         num_steps: 每个环境跑多少步。
         device: 仿真与推理所在设备。
         seed: 随机种子，固定它三个版本才面对同一批初始状态。
+        output_path: 可选的视频文件路径；摘要写入同名 .json。
+        demo_forward: 速度任务默认使用固定前进指令；显式 RL_DUCK_FORCE_CMD 优先。
 
     Returns:
         评测摘要字典，字段与落盘的 `.json` 一致。
     """
     torch.manual_seed(seed)
-    out_dir = result_root()
+    model, iteration, settings = load_policy(checkpoint, device)
+    task = settings.get("task") or TASK
+    if demo_forward and task.startswith(("Mjlab-Velocity-", "Mjlab-VelStand-")):
+        os.environ.setdefault("RL_DUCK_FORCE_CMD", "lin_vel_x=0.3,lin_vel_y=0,ang_vel_z=0")
+    video_output = (Path(output_path).expanduser().resolve() if output_path is not None
+                    else result_base() / task_slug(task) / f"{run_name}.mp4")
+    out_dir = video_output.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    json_output = out_dir / f"{run_name}.json"
-    video_output = out_dir / f"{run_name}.mp4"
+    json_output = video_output.with_suffix(".json")
 
     # 分辨率与取景必须显式给。mjlab 的默认是 320×240、相机 5 米外近乎水平 ——
     # 那样录出来的评测视频里鸭子只有几十像素、上面还压着一条黑边，而且它不报错。
     # 这里与关键帧用同一套取景，两者才对得上。
     env = DuckEnv(
+        task=task,
         num_envs=num_envs,
         device=device,
         seed=seed,
@@ -215,7 +228,6 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
     terminated_count = 0
     timeout_count = 0
     try:
-        model, iteration, settings = load_policy(checkpoint, env.device)
         # 顺序是硬的：先核对任务、再对齐课程表、最后 reset。
         # 初始姿态的混合是在 reset 那一刻按当前档位抽的，reset 之后再改只影响下一个回合。
         check_task_match(env, settings, checkpoint)
@@ -256,6 +268,8 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
         "run_name": run_name,
         "checkpoint": str(Path(checkpoint)),
         "checkpoint_iteration": iteration,
+        "task": task,
+        "forced_command": os.environ.get("RL_DUCK_FORCE_CMD"),
         "curriculum_step": curriculum_step,
         "video_output": str(video_output),
         "video_frames": len(frames),
@@ -287,11 +301,11 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
         ),
         "episode_refreshes": episode_refreshes,
     }
+    if not frames:
+        raise RuntimeError("没有渲染到任何帧，视频未生成")
+    fps = float(getattr(env, "metadata", {}).get("render_fps", 50.0))
+    media.write_video(str(video_output), frames, fps=fps)
     json_output.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-
-    if frames:
-        fps = float(getattr(env, "metadata", {}).get("render_fps", 50.0))
-        media.write_video(str(video_output), frames, fps=fps)
     return summary
 
 

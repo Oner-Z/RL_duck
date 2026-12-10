@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .venv/
 wandb/
+dataset/
 # 权重落 NAS（RL_DUCK_CKPT_ROOT），不进 git；万一有人在仓里生成也拦住。
 *.pt
 *.onnx

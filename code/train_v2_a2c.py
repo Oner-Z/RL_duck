@@ -23,6 +23,7 @@ from torch.utils.data import DataLoader, IterableDataset
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from env import MAX_ITERATIONS, NUM_ENVS, SEED, DuckEnv, task_slug
 from model import ActorCritic, compute_gae
+from paths import training_checkpoint_dir
 
 
 def default_checkpoint_root(run_name: str) -> Path:
@@ -315,7 +316,8 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
     Returns:
         最后一次存盘的 checkpoint 路径。
     """
-    checkpoint_dir = checkpoint_dir or default_checkpoint_root(run_name)
+    checkpoint_dir = Path(checkpoint_dir or default_checkpoint_root(run_name)).expanduser().resolve()
+    print(f"权重与训练日志保存到：{checkpoint_dir}", flush=True)
     gamma, lam = 0.99, 0.95
 
     torch.manual_seed(seed)
@@ -357,7 +359,8 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
 
 def main():
     """按课堂预算跑一次 A2C 训练。"""
-    run_training(
+    checkpoint = run_training(
+        checkpoint_dir=training_checkpoint_dir(),
         run_name=f"{task_slug()}-a2c",
         num_envs=NUM_ENVS,
         seed=SEED,
@@ -368,6 +371,7 @@ def main():
         wandb_project="rl_duck",
         wandb_mode="offline",
     )
+    print(f"训练完成，最后保存的权重：{checkpoint}")
 
 
 if __name__ == "__main__":
