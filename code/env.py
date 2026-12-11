@@ -48,7 +48,7 @@ TASK = os.environ.get("RL_DUCK_TASK") or _DEFAULT_TASK
 # ⇒ 2048→4096 几乎免费（说明还被核函数启动延迟卡着），4096→8192 净赚约 1.45 倍，
 #   8192→16384 完全打平（吞吐到顶）。**甜点在 8192。**
 # 显存从来不是约束：16384 个环境时 torch 峰值才 0.5 GiB，整卡占用不到 10 GB。
-_DEFAULT_NUM_ENVS = 4096
+_DEFAULT_NUM_ENVS = 16384
 NUM_ENVS = int(os.environ.get("RL_DUCK_NUM_ENVS") or _DEFAULT_NUM_ENVS)
 
 # 训练多少个迭代。一次迭代 = NUM_ENVS × 24 步。
@@ -56,7 +56,7 @@ NUM_ENVS = int(os.environ.get("RL_DUCK_NUM_ENVS") or _DEFAULT_NUM_ENVS)
 # 从 -0.1 分段拉到 -1.0、**到第 1500 迭代才到位**，跑 3000 就只有一半时间是在
 # 最终那套奖励下学的，三档对照会被这件事污染。上游 playbook 给步态类的量级是
 # 4000–6000；episodic 的动作类 1000 上下，换任务时把这里改成 2000 即可。
-_DEFAULT_MAX_ITERATIONS = 6000
+_DEFAULT_MAX_ITERATIONS = 3000
 MAX_ITERATIONS = int(os.environ.get("RL_DUCK_MAX_ITERATIONS") or _DEFAULT_MAX_ITERATIONS)
 
 # 随机种子。三档对照必须同种子，所以它也声明在这里而不是各 main() 里。
