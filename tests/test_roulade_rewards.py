@@ -18,7 +18,7 @@ from mjlab_microduck.tasks import mdp as microduck_mdp
 
 ROULADE_TASK = "Mjlab-Roulade-Flat-MicroDuck"
 PROGRESS_PARAMS = {
-    "target_angle": 2 * math.pi, "max_paid_rate": 5.0, "min_angle": math.radians(30),
+    "target_angle": 2 * math.pi, "max_paid_rate": 5.0, "min_angle": 0.0,
 }
 GATES = {"gate_lo": math.radians(260), "gate_hi": math.radians(330)}
 STANDING_PARAMS = {
@@ -51,11 +51,14 @@ class _HeadAsset:
         self.data = SimpleNamespace(
             default_joint_pos=home.expand(num_envs, -1).clone(),
             joint_pos=home.expand(num_envs, -1).clone(),
+            joint_vel=torch.zeros(num_envs, len(self.joint_names)),
             root_link_pos_w=torch.tensor([[0.0, 0.0, 0.115]]).repeat(num_envs, 1),
             root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).repeat(num_envs, 1),
             root_link_lin_vel_w=torch.zeros(num_envs, 3),
             root_link_ang_vel_b=torch.zeros(num_envs, 3),
+            root_link_ang_vel_w=torch.zeros(num_envs, 3),
             body_link_ang_vel_w=torch.zeros(num_envs, 1, 3),
+            body_link_pos_w=torch.tensor([[[0., 0., 0.2]]]).repeat(num_envs, 1, 1),
             body_link_quat_w=torch.tensor([[[2**-0.5, 0, 2**-0.5, 0]]]).repeat(num_envs, 1, 1),
         )
 
@@ -116,6 +119,7 @@ def _motion_env(num_envs=1, spawn_angle=0):
     env.num_envs = num_envs
     env.device = "cpu"
     env.step_dt = 0.02
+    env.action_manager = SimpleNamespace(action=torch.zeros(num_envs, 14))
     env.sim = SimpleNamespace(data=SimpleNamespace(qpos=torch.zeros(num_envs, 7)))
     env.sim.data.qpos[:, 3] = math.cos(math.radians(spawn_angle) / 2)
     env.sim.data.qpos[:, 5] = math.sin(math.radians(spawn_angle) / 2)
@@ -149,13 +153,141 @@ def test_small_steps_with_angular_velocity_bias_cannot_buy_rotation():
 
 
 def test_small_rocking_with_airborne_return_cannot_ratchet_progress():
-    """前倾接地、回摆离地反复 200 次，仍只有 15°；试探区内完全不付分。"""
+    """第一次前倾已有反馈，但重复 200 次只支付最初 15°，不能刷圈数或分数。"""
     env = _motion_env()
-    for _ in range(200):
-        assert _pitch_step(env, 15, supported=True).item() == 0
+    total = 0.0
+    for i in range(200):
+        # 使用真实的渐进姿态，避免单步超出每秒支付上限。
+        for degrees in (5, 10, 15):
+            reward = _pitch_step(env, degrees, supported=True).item()
+            assert (reward > 0) == (i == 0)
+            total += reward * env.step_dt
         assert _pitch_step(env, 0, supported=False).item() == 0
+    assert total == pytest.approx(15 / 360, abs=1e-5)
     assert torch.rad2deg(env._roulade_max).item() == pytest.approx(15, abs=1e-3)
     assert env._roulade_accum.item() == pytest.approx(0, abs=1e-4)
+
+
+def test_tuck_progress_pays_for_improvement_but_not_holding_or_revisiting():
+    env = _motion_env()
+    assert duck_env.roulade_tuck_progress(env).item() == 0
+    home = env.scene["robot"].data.joint_pos.clone()
+    env.scene["robot"].data.joint_pos[:, [0, 2]] = torch.tensor([-1., 1.])
+    first = duck_env.roulade_tuck_progress(env).item() * env.step_dt
+    assert 0 < first <= 1
+    assert duck_env.roulade_tuck_progress(env).item() == 0
+    env.scene["robot"].data.joint_pos.copy_(home)
+    assert duck_env.roulade_tuck_progress(env).item() == 0
+    env.scene["robot"].data.joint_pos[:, [0, 2]] = torch.tensor([-1., 1.])
+    assert duck_env.roulade_tuck_progress(env).item() == 0
+
+
+def test_head_approach_requires_forward_lean_and_only_pays_new_quality():
+    env = _motion_env()
+    head = env.scene["robot"].data
+    assert duck_env.roulade_head_approach(env).item() == 0
+    head.body_link_pos_w[:, 0, 2] = 0.02
+    # 仅低头、没有实际前倾，不买翻滚进度。
+    assert duck_env.roulade_head_approach(env).item() == 0
+    _pitch_step(env, 30)
+    paid = duck_env.roulade_head_approach(env).item() * env.step_dt
+    assert 0 < paid <= 1
+    for degrees in (10, 30, 10, 30):
+        _pitch_step(env, degrees)
+        assert duck_env.roulade_head_approach(env).item() == pytest.approx(0, abs=1e-5)
+    _pitch_step(env, 180)
+    assert duck_env.roulade_head_approach(env).item() == 0
+
+
+def test_head_and_inversion_milestones_are_paid_once():
+    env = _motion_env()
+    env.scene.sensors["head_ground_contact"].data.found.fill_(1)
+    _pitch_step(env, 60)
+    assert duck_env.roulade_milestone_bonus(env).item() * env.step_dt == pytest.approx(2.)
+    assert duck_env.roulade_milestone_bonus(env).item() == 0
+    _pitch_step(env, 180)
+    assert duck_env.roulade_milestone_bonus(env).item() * env.step_dt == pytest.approx(1.)
+    assert duck_env.roulade_milestone_bonus(env).item() == 0
+
+
+@pytest.mark.parametrize("angle", [60, 180, 300])
+def test_curriculum_spawns_do_not_buy_milestones_and_early_spawns_need_real_head_contact(angle):
+    env = _motion_env(spawn_angle=angle)
+    assert not env._roulade_from_standing.any()
+    assert env._roulade_head_latch.item() == (angle >= 170)
+    assert duck_env.roulade_milestone_bonus(env).item() == 0
+    assert duck_env.roulade_tuck_progress(env).item() == 0
+    assert duck_env.roulade_head_approach(env).item() == 0
+
+
+def test_bounded_cost_contains_finite_spikes_and_records_clipping():
+    env = _motion_env(6)
+    values = torch.tensor([0., 7., 1e12, torch.inf, torch.nan, -torch.inf])
+    result = duck_env.roulade_bounded_cost(
+        env, bounded_func=lambda _env: values, max_abs_value=100.,
+    )
+    torch.testing.assert_close(result, torch.tensor([0., 7., 100., 100., 0., -100.]))
+    assert env._roulade_reward_clipped.tolist() == [False, False, True, True, True, True]
+    env._roulade_shaping_best.fill_(1.)
+    duck_env.reset_roulade_tracking(env, torch.tensor([2]))
+    assert not env._roulade_reward_clipped[2]
+    assert env._roulade_reward_clipped[3:].all()
+    assert env._roulade_shaping_best[2].isnan().all()
+    assert (env._roulade_shaping_best[3:] == 1.).all()
+
+
+def test_smoothing_cost_is_light_before_roll_and_stronger_only_after_actual_progress():
+    env = _motion_env(5)
+    env._roulade_accum[:] = torch.deg2rad(torch.tensor([0., 180., 295., 360., 360.]))
+    env._roulade_max.copy_(env._roulade_accum)
+    env._roulade_head_latch[:] = torch.tensor([False, True, True, True, False])
+    cost = duck_env.roulade_post_roll_cost(
+        env, cost_func=lambda _env: torch.full((5,), 10.), initial_fraction=0.2, **GATES,
+    )
+    torch.testing.assert_close(cost, torch.tensor([2., 2., 6., 10., 2.]))
+
+
+def test_finite_but_nonphysical_states_reset_before_nan():
+    env = _motion_env(6)
+    data = env.scene["robot"].data
+    data.root_link_ang_vel_b[0, 1] = 5.5  # 正常过顶角速度不能被当作异常。
+    data.root_link_lin_vel_w[1, 0] = 11.
+    data.root_link_ang_vel_b[2, 1] = 61.
+    data.joint_vel[3, 0] = 101.
+    env.action_manager.action[4, 0] = 11.
+    data.root_link_pos_w[5, 2] = 1.1
+    assert duck_env.roulade_invalid_state(env).tolist() == [False, True, True, True, True, True]
+
+
+def test_invalid_state_cannot_buy_progress_or_milestones_by_resetting_early():
+    env = _motion_env()
+    env.action_manager.action.fill_(11.)
+    assert duck_env.roulade_invalid_state(env).item()
+    env.scene.sensors["head_ground_contact"].data.found.fill_(1)
+    assert _pitch_step(env, 60).item() == 0
+    assert not env._roulade_head_latch.any()
+    assert duck_env.roulade_milestone_bonus(env).item() == 0
+    assert duck_env.roulade_head_approach(env).item() == 0
+    assert duck_env.roulade_invalid_cost(env).item() * env.step_dt == pytest.approx(1.)
+
+
+def test_discovery_config_has_no_timed_penalty_ramp_and_is_idempotent():
+    cfg = load_env_cfg(ROULADE_TASK)
+    for _ in range(2):
+        duck_env.configure_roulade_rewards(cfg, ROULADE_TASK)
+        assert cfg.rewards["roulade_progress"].params["min_angle"] == 0.
+        assert len(cfg.curriculum["roulade_spawn_mix"].params["param_stages"]) == 1
+        assert not {"action_rate_weight", "arrival_damping_weight", "torque_rate_weight",
+                    "gentle_landing_weight", "com_range", "head_com_range"} & cfg.curriculum.keys()
+        action = cfg.rewards["action_rate_l2"]
+        assert action.func is duck_env.roulade_bounded_cost
+        assert action.params["bounded_func"] is duck_env.roulade_post_roll_cost
+        assert action.params["initial_fraction"] == pytest.approx(0.2)
+        damping = cfg.rewards["arrival_damping"]
+        assert "asset_cfg" in damping.params
+        assert damping.params["asset_cfg"].body_names == ("trunk_base",)
+        assert cfg.events["randomize_com"].params["ranges"] == (-0.003, 0.003)
+        assert cfg.terminations["nan_state"].func is duck_env.roulade_invalid_state
 
 
 def test_revisiting_head_pivot_frontier_pays_nothing():
@@ -293,12 +425,14 @@ def test_roulade_env_runs_with_neck_reward_and_resets_completion_gate():
         base = env.unwrapped
         reward = base.reward_manager.get_term_cfg("roulade_neck_return")
         assert reward.weight == pytest.approx(-1.0)
+        assert reward.params["bounded_func"] is duck_env.roulade_neck_return_cost
+        reward_params = reward.params
         landing = base.reward_manager.get_term_cfg("roulade_landing_composite")
-        assert {k: reward.params[k] for k in GATES} == {k: landing.params[k] for k in GATES}
-        assert reward.params["height_low"] == pytest.approx(0.09)
-        assert reward.params["height_high"] == pytest.approx(0.11)
+        assert {k: reward_params[k] for k in GATES} == {k: landing.params[k] for k in GATES}
+        assert reward_params["height_low"] == pytest.approx(0.09)
+        assert reward_params["height_high"] == pytest.approx(0.11)
         damping = base.reward_manager.get_term_cfg("arrival_damping")
-        assert damping.func is duck_env.roulade_arrival_damping
+        assert damping.params["bounded_func"] is duck_env.roulade_arrival_damping
         assert {k: damping.params[k] for k in GATES} == GATES
         # 通过运行中的课程表固定站立起点；env.cfg 是配置副本，直接改它不生效。
         mix = base.curriculum_manager.get_term_cfg("roulade_spawn_mix")

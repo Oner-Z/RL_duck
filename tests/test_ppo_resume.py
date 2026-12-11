@@ -67,6 +67,8 @@ def test_rollout_logs_completed_rolls_separately_from_curriculum_recoveries():
                 "recovery_success": torch.tensor([False, True, True]),
                 "head_contact": torch.tensor([False, True, True]),
                 "max_angle_deg": torch.tensor([45., 360., 360.]),
+                "reward_clipped": torch.tensor([True, False, False]),
+                "invalid_state": torch.tensor([True, False, False]),
             }
             return actor, critic, rewards, done, {"roulade": outcome}
 
@@ -79,6 +81,8 @@ def test_rollout_logs_completed_rolls_separately_from_curriculum_recoveries():
         "roulade/standing_episodes": 2., "roulade/recovery_episodes": 1.,
         "roulade/standing_success_rate": 0.5, "roulade/head_contact_rate": 0.5,
         "roulade/mean_max_angle_deg": 202.5, "roulade/recovery_success_rate": 1.,
+        "roulade/reward_clipped_rate": pytest.approx(1 / 3),
+        "roulade/invalid_state_rate": pytest.approx(1 / 3),
     }
     assert rollout["episode_metrics"] == expected
     batches = list(dataset.iter_mini_batches(rollout))

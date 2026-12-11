@@ -68,9 +68,14 @@ PPO 数据集显式声明每轮 batch 数，避免 Lightning 额外采样后丢�
 前滚翻的奖励在 `code/env.py` 的 `configure_roulade_rewards()` 中配置，防止用踱步、
 回摆或起伏替代完整动作：
 
-- **几何转角**：从实际姿态跨 ±π 展开转角。向前需要接地且保持翻滚平面；
-  回摆始终扣回，不能利用离地或侧倾关掉回摆计数。30° 以内的试探不付进度分，
-  已领取的角度不能再次领取，整圈的进度奖励封顶。
+- **起手连续反馈**：从 0° 开始支付新的最大前倾角，去掉原来的 30° 奖励空窗。
+  `roulade_tuck` 奖励头颈向收头姿态靠近，`roulade_head_approach` 奖励前倾时头部降低且
+  头顶朝地；两项只为超过本回合历史最佳质量的改善付分，出生姿态作为基线，保持、
+  往返或悬停不反复得分。按权重计，两项每回合分别最多支付 0.5 和 1。
+- **几何转角与里程碑**：向前需要接地且保持翻滚平面，回摆始终扣回，不能利用离地或
+  侧倾关掉回摆计数。已领取的角度不能再次领取，整圈进度奖励仍封顶为 8。
+  真实头顶支撑再支付一次 2 分，从站立经过倒立支付一次 1 分；课程出生不领已有里程碑。
+  170° 之前的课程出生也必须真实取得头顶支撑，170° 及之后才保留恢复课程的预置支撑。
 - **支撑与起身**：头部支撑奖励只随新的转角前沿支付；末段上升奖励只随新高度支付。
   翻到末段后又倒回起点，不能继续领取落地正奖励。
 - **完成判定**：从站立出发、头顶支撑、经过倒立、净前滚转角至少 330°，再在站立高度
@@ -80,23 +85,39 @@ PPO 数据集显式声明每轮 batch 数，避免 Lightning 额外采样后丢�
 - **起身与回正**：保留 260°～330° 的落地渐变门限，以及按高度启用的头颈回正惩罚
   `roulade_neck_return`（权重 `-1.0`）。落地阻尼 `arrival_damping` 也必须经过头顶支撑、
   进入末段才启用，避免后期课程在站立起手时惩罚前倾。
+- **先学动作再约束质量**：移除按 1500/2500/3000 轮自动加强的平滑惩罚和质心随机化课程。
+  动作变化代价在起手阶段等效权重为 `-0.02`，随末段门限增加到 `-0.1`；扭矩变化代价
+  只在末段启用。躯干与头部质心随机化固定为 ±3 mm，站立/中途出生保持 50%/50%。
+  当前配置用于动作探索，后续仿真到实物部署仍需另行验证随机化与动作质量。
+- **数值保护**：惩罚原始值通常限制在 ±100，垂直加速度项限制在 ±1000，并记录裁剪事件。
+  超出宽松物理范围的速度、动作或高度会终止回合，异常步不领正奖励，并支付一次 2 分
+  终止代价；这些保护用于抑制异常样本，不能替代追查仿真失稳的根因。
 
 PPO 的 `metrics.jsonl` 和 W&B 同时记录 `roulade/standing_success_rate`、
 `roulade/head_contact_rate`、`roulade/mean_max_angle_deg`，以及两类出生的回合数和
 `roulade/recovery_success_rate`。统计范围是本轮采样中结束的回合；某类没有结束回合时
 只记录该类样本数为零，省略对应的比率。判断是否学会完整动作应看站立起点成功率。
+新增 `roulade/reward_clipped_rate`（发生过惩罚裁剪的回合占比）与
+`roulade/invalid_state_rate`（异常状态终止回合占比），排查数值尖峰时应同时观察。
+新前滚翻 checkpoint 的 `training_settings.roulade_reward_version` 为 `2`，便于区分奖励版本。
 
 修改奖励需要重新训练或续训，已有权重的动作不会因播放时换了奖励而改变。
-已陷入踱步的策略建议先用新目录从头训练，保留原实验用于对照：
+`qian/model_3000.pt` 所属旧实验未学会完整动作，并出现过严重数值尖峰，这次建议从头训练。
+同步到服务器后，先验证奖励计算与环境，再开始训练；通过测试不等于已经验证训练收敛：
 
 ```bash
-RL_DUCK_TASK=Mjlab-Roulade-Flat-MicroDuck RL_DUCK_NUM_ENVS=512 RL_DUCK_MAX_ITERATIONS=3000 \
-  ./run.sh train ./dataset/models/trained/qiangunfan-geometric
+./run.sh python -m pytest tests/test_roulade_rewards.py tests/test_ppo_resume.py -q
+```
 
-# 若要沿用原策略，另存一档：从 4000 次续训到 5000 次
-RL_DUCK_TASK=Mjlab-Roulade-Flat-MicroDuck RL_DUCK_MAX_ITERATIONS=5000 \
-  ./run.sh train ./dataset/models/trained/qiangunfan-geometric-resume \
-  --resume ./dataset/models/trained/qiangunfan/model_4000.pt
+可使用新目录保留对照；如果继续使用 `qian/`，先结束旧进程、另存要保留的实验产物，
+清空旧 `metrics.jsonl`，避免混合两版奖励的训练曲线：
+
+```bash
+RL_DUCK_TASK=Mjlab-Roulade-Flat-MicroDuck RL_DUCK_NUM_ENVS=8192 RL_DUCK_MAX_ITERATIONS=3000 \
+  ./run.sh train ./dataset/models/trained/qian
+
+# 新奖励同版的 checkpoint 可续训，例如从 1000 次继续到 3000 次
+./continue.sh ./dataset/models/trained/qian/model_1000.pt 2000
 ```
 
 前滚翻录像评测固定从站立开始，避免混入已经翻了半圈的课程出生。

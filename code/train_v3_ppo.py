@@ -27,7 +27,16 @@ from tensordict import TensorDict
 from torch.utils.data import DataLoader, IterableDataset
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from env import MAX_ITERATIONS, NUM_ENVS, SEED, TASK, DuckEnv, task_slug, task_symmetry_cfg
+from env import (
+    MAX_ITERATIONS,
+    NUM_ENVS,
+    ROULADE_REWARD_VERSION,
+    SEED,
+    TASK,
+    DuckEnv,
+    task_slug,
+    task_symmetry_cfg,
+)
 from model import ActorCritic, compute_gae
 
 
@@ -336,6 +345,9 @@ class DuckRolloutDataset(IterableDataset):
                 episode_metrics["roulade/recovery_success_rate"] = float(
                     outcomes["recovery_success"][recovery].float().mean()
                 )
+            for field in ("reward_clipped", "invalid_state"):
+                if field in outcomes and outcomes[field].numel():
+                    episode_metrics[f"roulade/{field}_rate"] = float(outcomes[field].float().mean())
 
         return {
             "obs": obs_steps,
@@ -775,6 +787,8 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         "obs_dim": env.obs_dim, "critic_obs_dim": env.critic_obs_dim, "action_dim": env.action_dim,
         "task": env.task, "symmetry": symmetry_cfg,
     }
+    if env.task == "Mjlab-Roulade-Flat-MicroDuck":
+        training_settings["roulade_reward_version"] = ROULADE_REWARD_VERSION
     if resume_path is not None:
         training_settings.update(resume_from=str(resume_path), start_iteration=start_iteration)
 
