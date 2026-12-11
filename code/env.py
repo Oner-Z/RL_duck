@@ -2,7 +2,7 @@
 
 这是整个 code/ 目录里**唯一与机器人有关**的文件。物理、观测、基础奖励、终止条件来自
 `mjlab_microduck`（pyproject 钉了 commit 的依赖）。这里按 `TASK` 取环境配置、设置
-并行环境数、补充前滚翻末段的起身与站稳奖励，再把观测拆成 actor 和 critic 各自那一份。
+并行环境数、修正前滚翻的几何进度与防刷分判定，再把观测拆成 actor 和 critic 各自那一份。
 三个训练版本共用本文件，对照时环境完全一致。
 
 **换任务只改 `TASK` 那一行。** 注册表里 33 个任务（13 个平地主任务 + 碎石地与带齿隙孪生）
@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from typing import Any
 
@@ -21,7 +22,7 @@ from typing import Any
 import mjlab_microduck.tasks  # noqa: F401
 import torch
 from mjlab.envs.manager_based_rl_env import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
-from mjlab.managers import RewardTermCfg
+from mjlab.managers import EventTermCfg, MetricsTermCfg, RewardTermCfg
 from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg
 from mjlab_microduck.tasks import mdp as microduck_mdp
 
@@ -112,6 +113,140 @@ def task_symmetry_cfg(task: str = TASK) -> dict | None:
     return getattr(load_rl_cfg(task).algorithm, "symmetry_cfg", None)
 
 
+def _roulade_pitch(quat: torch.Tensor) -> torch.Tensor:
+    """由真实姿态取绕身体横轴的相位；纯前滚翻时跨 ±π，且不受世界航向影响。"""
+    w, x, y, z = quat.unbind(dim=-1)
+    return torch.atan2(2 * (w * y - x * z), 1 - 2 * (x.square() + y.square()))
+
+
+def reset_roulade_tracking(env: ManagerBasedRlEnv, env_ids: torch.Tensor) -> None:
+    """上游设置出生姿态之后，只重置这些环境的几何进度与成功状态。"""
+    if not hasattr(env, "_roulade_pitch_prev"):
+        env._roulade_pitch_prev = torch.zeros(env.num_envs, device=env.device)
+        env._roulade_frontier_delta = torch.zeros_like(env._roulade_pitch_prev)
+        env._roulade_rise_max = torch.full_like(env._roulade_pitch_prev, -torch.inf)
+        env._roulade_rise_reward = torch.zeros_like(env._roulade_pitch_prev)
+        env._roulade_stable_time = torch.zeros_like(env._roulade_pitch_prev)
+        env._roulade_success = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._roulade_from_standing = env._roulade_success.clone()
+        env._roulade_inverted = env._roulade_success.clone()
+        env._roulade_new_success = env._roulade_success.clone()
+        env._roulade_tracking_step = -1
+        env._roulade_rise_step = -1
+        env._roulade_success_step = -1
+    # reset 事件中 derived pose 尚未刷新，要读上游刚写入的 qpos。
+    env._roulade_pitch_prev[env_ids] = _roulade_pitch(env.sim.data.qpos[env_ids, 3:7])
+    env._roulade_frontier_delta[env_ids] = 0
+    env._roulade_rise_max[env_ids] = -torch.inf
+    env._roulade_rise_reward[env_ids] = 0
+    env._roulade_stable_time[env_ids] = 0
+    env._roulade_success[env_ids] = False
+    env._roulade_new_success[env_ids] = False
+    # 上游只给 mid-roll 出生预置 head latch；保留恢复课程，但成功率要区分出生桶。
+    env._roulade_from_standing[env_ids] = ~env._roulade_head_latch[env_ids]
+    env._roulade_inverted[env_ids] = False
+
+
+def _update_roulade_tracking(env: ManagerBasedRlEnv) -> None:
+    """用姿态差更新净转角；正向需支撑与平面门限，负向始终扣回，防止门限棘轮。"""
+    step = int(env.common_step_counter)
+    if step == env._roulade_tracking_step:
+        return
+    robot = env.scene["robot"]
+    quat = robot.data.root_link_quat_w
+    pitch = _roulade_pitch(quat)
+    diff = pitch - env._roulade_pitch_prev
+    delta = torch.atan2(torch.sin(diff), torch.cos(diff))
+    delta = torch.nan_to_num(delta, nan=0.0)
+    env._roulade_pitch_prev.copy_(pitch)
+
+    supported = microduck_mdp._sensor_any_contact(env, "robot_ground_contact")
+    if supported is None:
+        raise ValueError("前滚翻几何进度需要 robot_ground_contact")
+    lateral = microduck_mdp._lateral_axis_z(quat).abs()
+    t = ((0.866 - lateral) / (0.866 - 0.5)).clamp(0, 1)
+    support_gate = supported * (t * t * (3 - 2 * t))
+    # 不能把负向运动也乘接地/平面门限：离地回摆、歪身回摆仍必须抵消前倾。
+    credited = torch.where(delta > 0, delta * support_gate, delta)
+    env._roulade_accum += credited
+    frontier = torch.maximum(env._roulade_max, env._roulade_accum)
+    env._roulade_frontier_delta = frontier - env._roulade_max
+    env._roulade_max = frontier
+    upright = 1 - 2 * (quat[:, 1].square() + quat[:, 2].square())
+    env._roulade_inverted |= (upright < -0.7) & (support_gate > 0.5)
+    head = microduck_mdp._sensor_any_contact(env, "head_ground_contact")
+    if head is None:
+        raise ValueError("前滚翻完成判定需要 head_ground_contact")
+    env._roulade_head_latch |= (
+        head & microduck_mdp._head_top_down(env, robot)
+        & (env._roulade_accum > math.radians(20))
+        & (env._roulade_accum < math.radians(170))
+        & (support_gate > 0.5)
+    )
+    # 后续上游落地奖励复用同一份状态；关闭其角速度积分，不能再积分第二遍。
+    env._roulade_last_update_step = step
+    env._roulade_tracking_step = step
+
+
+def roulade_geometric_progress(
+    env: ManagerBasedRlEnv, target_angle: float, max_paid_rate: float,
+    min_angle: float,
+) -> torch.Tensor:
+    """只付超出试探区的历史最大几何转角增量；回摆后再前倾不能重复收分。"""
+    _update_roulade_tracking(env)
+    frontier = env._roulade_max.clamp(min=min_angle, max=target_angle)
+    paid = env._roulade_paid.clamp(min=min_angle, max=target_angle)
+    delta = (frontier - paid).clamp(min=0, max=max_paid_rate * env.step_dt)
+    env._roulade_paid = torch.maximum(env._roulade_paid, frontier)
+    return delta / (env.step_dt * (target_angle - min_angle))
+
+
+def roulade_frontier_head_pivot(
+    env: ManagerBasedRlEnv, sensor_name: str, angle_lo: float, angle_hi: float,
+    rate_norm: float,
+) -> torch.Tensor:
+    """头部支撑只随新的转角前沿付分，头触地来回摇不能反复领取。"""
+    _update_roulade_tracking(env)
+    robot = env.scene["robot"]
+    contact = microduck_mdp._sensor_any_contact(env, sensor_name)
+    if contact is None:
+        raise ValueError(f"前滚翻缺少接触传感器 {sensor_name!r}")
+    window = (env._roulade_accum > angle_lo) & (env._roulade_accum < angle_hi)
+    rate = (env._roulade_frontier_delta / (env.step_dt * rate_norm)).clamp(0, 1)
+    top = 0.3 + 0.7 * microduck_mdp._head_top_down(env, robot)
+    return contact * window * rate * top
+
+
+def roulade_frontier_rise(
+    env: ManagerBasedRlEnv, max_height: float, gate_lo: float, gate_hi: float,
+) -> torch.Tensor:
+    """末段只奖励首次达到的新高度；上下踱动不能重复领取上升速度奖励。"""
+    _update_roulade_tracking(env)
+    if env._roulade_rise_step != int(env.common_step_counter):
+        robot = env.scene["robot"]
+        height = robot.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+        gate = microduck_mdp._roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+        capped = height.clamp(max=max_height)
+        previous = torch.where(torch.isfinite(env._roulade_rise_max),
+                               env._roulade_rise_max, capped)
+        delta = (capped - previous).clamp(min=0)
+        env._roulade_rise_reward = delta / env.step_dt * gate
+        env._roulade_rise_max = torch.where(
+            gate > 0, torch.maximum(previous, capped), env._roulade_rise_max,
+        )
+        env._roulade_rise_step = int(env.common_step_counter)
+    return env._roulade_rise_reward
+
+
+def roulade_current_landing(
+    env: ManagerBasedRlEnv, reward_func: Any, **params: Any,
+) -> torch.Tensor:
+    """保留原来的落地梯度，但倒回起点时不再领取落地正奖励。"""
+    _update_roulade_tracking(env)
+    score = reward_func(env, **params)
+    return score * (env._roulade_accum >= params["gate_lo"])
+
+
 def _roulade_height_blend(
     env: ManagerBasedRlEnv, height_low: float, height_high: float,
 ) -> torch.Tensor:
@@ -167,15 +302,26 @@ def roulade_neck_return_cost(
     return gate * _roulade_height_blend(env, height_low, height_high) * microduck_mdp.neck_joint_pos_l2(env)
 
 
+def roulade_arrival_damping(
+    env: ManagerBasedRlEnv, gate_lo: float, gate_hi: float, **params: Any,
+) -> torch.Tensor:
+    """落地阻尼只在翻滚末段启用，避免站立起手时就惩罚前倾角速度。"""
+    _update_roulade_tracking(env)
+    gate = microduck_mdp._roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+    return gate * microduck_mdp.body_ang_vel_at_height(env, **params)
+
+
 def roulade_stable_standing(
     env: ManagerBasedRlEnv, target_height: float, height_std: float, upright_std: float,
     gate_lo: float, gate_hi: float, sensor_name: str,
     lin_vel_std: float = 0.15, ang_vel_std: float = 1.0, neck_std: float = 0.5,
 ) -> torch.Tensor:
-    """翻完后站到目标高度、双脚着地、头颈回正且身体稳定时持续给分。"""
+    """翻完后站稳给分；连续稳定 0.3 秒才锁存成功，课程出生单列为恢复成功。"""
+    _update_roulade_tracking(env)
     standing = microduck_mdp.roulade_landing_sharp(
         env, target_height, height_std, upright_std, gate_lo, gate_hi,
     )
+    standing = standing * (env._roulade_accum >= gate_lo)
     robot = env.scene["robot"]
     found = env.scene.sensors[sensor_name].data.found
     both_feet = (found.reshape(env.num_envs, -1) > 0).all(dim=-1)
@@ -184,16 +330,75 @@ def roulade_stable_standing(
         + robot.data.root_link_ang_vel_b.square().sum(dim=-1) / ang_vel_std**2
     )
     neck_cost = microduck_mdp.neck_joint_pos_l2(env) / neck_std**2
+    if env._roulade_success_step != int(env.common_step_counter):
+        height = robot.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2]
+        quat = robot.data.root_link_quat_w
+        upright = 1 - 2 * (quat[:, 1].square() + quat[:, 2].square())
+        stable = (
+            env._roulade_head_latch & (env._roulade_accum >= gate_hi)
+            & (env._roulade_inverted | ~env._roulade_from_standing)
+            & both_feet & (height >= target_height - 0.01)
+            & (upright >= math.cos(math.radians(15)))
+            & (robot.data.root_link_lin_vel_w.norm(dim=-1) <= lin_vel_std)
+            & (robot.data.root_link_ang_vel_b.norm(dim=-1) <= ang_vel_std)
+            & (neck_cost <= 1)
+        )
+        env._roulade_stable_time = torch.where(
+            stable, env._roulade_stable_time + env.step_dt, 0.0,
+        )
+        success = env._roulade_stable_time >= 0.3 - 1e-6
+        env._roulade_new_success = success & ~env._roulade_success
+        env._roulade_success |= success
+        # 这些是重置前的快照，reset 事件保留它们，让 DuckEnv.step 能返回终态结果。
+        env._roulade_step_outcome = {
+            "from_standing": env._roulade_from_standing.clone(),
+            "success": (env._roulade_success & env._roulade_from_standing).clone(),
+            "recovery_success": env._roulade_success.clone(),
+            "max_angle_deg": torch.rad2deg(env._roulade_max).clone(),
+            "head_contact": env._roulade_head_latch.clone(),
+        }
+        env._roulade_success_step = int(env.common_step_counter)
     return standing * both_feet * torch.exp(-speed_cost - neck_cost)
 
 
+def roulade_completion_bonus(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """每回合只支付一次完成奖金；奖励管理器还会乘 dt，此处先抵消。"""
+    return env._roulade_new_success.float() / env.step_dt
+
+
+def roulade_unfinished_cost(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """未完成的每秒固定代价，鼓励尽快完成动作。"""
+    return (~env._roulade_success).float()
+
+
+def roulade_episode_metric(env: ManagerBasedRlEnv, field: str) -> torch.Tensor:
+    """返回终态快照，供 MetricsManager 按 last 记录，避免成功率按帧平均。"""
+    return env._roulade_step_outcome[field].float()
+
+
 def configure_roulade_rewards(cfg: ManagerBasedRlEnvCfg, task: str) -> None:
-    """补全前滚翻的起身、头颈回正和站稳奖励，门限沿用任务的落地奖励。"""
+    """防止踱步刷分，并补全前滚翻的起身、头颈回正、站稳及完成判定。"""
     if task != "Mjlab-Roulade-Flat-MicroDuck":
         return
+    cfg.events["track_roulade_state"] = EventTermCfg(func=reset_roulade_tracking, mode="reset")
+    cfg.rewards["roulade_progress"] = RewardTermCfg(
+        func=roulade_geometric_progress, weight=8.0,
+        params={"target_angle": 2 * math.pi, "max_paid_rate": 5.0,
+                "min_angle": math.radians(30)},
+    )
+    # 必须先更新几何进度并置上游 step guard，再让其他翻滚项读取同一份状态。
+    cfg.rewards = {"roulade_progress": cfg.rewards["roulade_progress"],
+                   **{name: term for name, term in cfg.rewards.items() if name != "roulade_progress"}}
+    cfg.rewards["roulade_head_pivot"].func = roulade_frontier_head_pivot
+    cfg.rewards["roulade_rise_velocity"].func = roulade_frontier_rise
     landing = cfg.rewards["roulade_landing_composite"].params
     gates = {"gate_lo": landing["gate_lo"], "gate_hi": landing["gate_hi"]}
     target_height = landing["target_height"]
+    # 上游只按高度/倾角开阻尼，站立起手也满足门限；后期课程会因此压制前倾。
+    # 保留原权重及课程表，额外要求已滚过头顶并进入末段。
+    damping = cfg.rewards["arrival_damping"]
+    damping.func = roulade_arrival_damping
+    damping.params = {**damping.params, **gates}
     cfg.rewards["roulade_upright_after_roll"] = RewardTermCfg(
         func=roulade_upright_at_height,
         weight=1.5,
@@ -211,12 +416,31 @@ def configure_roulade_rewards(cfg: ManagerBasedRlEnvCfg, task: str) -> None:
         params={**gates, "height_low": 0.09, "height_high": target_height - 0.005},
     )
     # 严格落地层已有高度与姿态尺度；新增项在此基础上要求接触和低速。
-    sharp = cfg.rewards["roulade_landing_sharp"].params
+    sharp = {key: value for key, value in cfg.rewards["roulade_landing_sharp"].params.items()
+             if key != "reward_func"}
     cfg.rewards["roulade_stable_standing"] = RewardTermCfg(
         func=roulade_stable_standing,
         weight=2.0,
         params={**sharp, "sensor_name": "feet_ground_contact"},
     )
+    for name in ("roulade_landing_composite", "roulade_upright_after_roll",
+                 "roulade_height_after_roll", "roulade_landing_sharp"):
+        term = cfg.rewards[name]
+        if term.func is roulade_current_landing:
+            continue
+        term.params = {**term.params, "reward_func": term.func}
+        term.func = roulade_current_landing
+    # stable_standing 在前面更新成功状态，这两项只读取它；完成后不能重复领奖金。
+    cfg.rewards["roulade_completion_bonus"] = RewardTermCfg(
+        func=roulade_completion_bonus, weight=3.0,
+    )
+    cfg.rewards["roulade_unfinished"] = RewardTermCfg(
+        func=roulade_unfinished_cost, weight=-0.5,
+    )
+    for field in ("success", "recovery_success", "from_standing", "max_angle_deg", "head_contact"):
+        cfg.metrics[f"roulade_{field}"] = MetricsTermCfg(
+            func=roulade_episode_metric, params={"field": field}, reduce="last",
+        )
 
 
 def split_actor_critic_obs(obs):
@@ -479,11 +703,14 @@ class DuckEnv:
         obs, rewards, terminated, time_outs, extras = self._env.step(actions)
         dones = torch.logical_or(terminated, time_outs)
         actor_obs, critic_obs = split_actor_critic_obs(obs)
-        return actor_obs, critic_obs, rewards, dones, {
+        info = {
             "time_outs": time_outs,
             "terminated": terminated,
             "mjlab_extras": extras,
         }
+        if self.task == "Mjlab-Roulade-Flat-MicroDuck":
+            info["roulade"] = self._env._roulade_step_outcome
+        return actor_obs, critic_obs, rewards, dones, info
 
     def render(self):
         """渲染一帧画面，录 rollout 视频与出关键帧序列时用。

@@ -55,6 +55,60 @@ class _CountingEnv:
         self.closed = True
 
 
+def test_rollout_logs_completed_rolls_separately_from_curriculum_recoveries():
+    """只统计结束的回合，忽略中途成功快照，并把整段统计传到每个 minibatch。"""
+    class RouladeEnv(_CountingEnv):
+        def step(self, actions):
+            actor, critic, rewards, _, _ = super().step(actions)
+            done = torch.tensor([self.steps == 1, self.steps == 1, self.steps == 3])
+            outcome = {
+                "from_standing": torch.tensor([True, False, True]),
+                "success": torch.tensor([False, False, True]),
+                "recovery_success": torch.tensor([False, True, True]),
+                "head_contact": torch.tensor([False, True, True]),
+                "max_angle_deg": torch.tensor([45., 360., 360.]),
+            }
+            return actor, critic, rewards, done, {"roulade": outcome}
+
+    env = RouladeEnv(num_envs=3, device="cpu", seed=1)
+    policy = ActorCritic(obs_dim=3, critic_obs_dim=4, action_dim=2,
+                         actor_hidden_dims=(8,), critic_hidden_dims=(8,))
+    dataset = ppo.DuckRolloutDataset(env, policy, 3, 0.99, 0.95, 2, 1)
+    rollout = dataset.sample_rollout()
+    expected = {
+        "roulade/standing_episodes": 2., "roulade/recovery_episodes": 1.,
+        "roulade/standing_success_rate": 0.5, "roulade/head_contact_rate": 0.5,
+        "roulade/mean_max_angle_deg": 202.5, "roulade/recovery_success_rate": 1.,
+    }
+    assert rollout["episode_metrics"] == expected
+    batches = list(dataset.iter_mini_batches(rollout))
+    assert len(batches) == 2
+    assert all(batch["episode_metrics"] == expected for batch in batches)
+
+
+def test_rollout_without_completed_episodes_omits_success_rates():
+    """没有完整回合时记录样本数为零，不伪造零成功率。"""
+    class RouladeEnv(_CountingEnv):
+        def step(self, actions):
+            actor, critic, rewards, done, _ = super().step(actions)
+            outcome = {
+                "from_standing": torch.ones(self.num_envs, dtype=torch.bool),
+                "success": torch.zeros(self.num_envs, dtype=torch.bool),
+                "recovery_success": torch.zeros(self.num_envs, dtype=torch.bool),
+                "head_contact": torch.zeros(self.num_envs, dtype=torch.bool),
+                "max_angle_deg": torch.zeros(self.num_envs),
+            }
+            return actor, critic, rewards, done, {"roulade": outcome}
+
+    env = RouladeEnv(num_envs=3, device="cpu", seed=1)
+    policy = ActorCritic(obs_dim=3, critic_obs_dim=4, action_dim=2,
+                         actor_hidden_dims=(8,), critic_hidden_dims=(8,))
+    dataset = ppo.DuckRolloutDataset(env, policy, 3, 0.99, 0.95, 1, 1)
+    assert dataset.sample_rollout()["episode_metrics"] == {
+        "roulade/standing_episodes": 0., "roulade/recovery_episodes": 0.,
+    }
+
+
 @pytest.mark.parametrize("saved_env_steps", [None, 12345])
 def test_resume_restores_training_state_and_counts_only_remaining_iterations(
     tmp_path, monkeypatch, saved_env_steps,

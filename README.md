@@ -65,19 +65,45 @@ PPO 数据集显式声明每轮 batch 数，避免 Lightning 额外采样后丢�
 仿真状态和随机数状态没有存进旧 checkpoint，续训会重置环境，不能逐步重现不中断的训练。
 目前 `--resume` 仅用于 `train_v3_ppo.py`。
 
-前滚翻任务额外启用 `roulade_neck_return` 惩罚：累计翻滚角度在 260°～330° 之间
-逐渐启用，并要求本回合曾出现头顶触地；约束头颈回到默认站立姿态，减少翻完后持续后仰。
-权重在 `code/env.py` 的 `configure_roulade_head_return()` 中设置，初始为 `-1.0`。
-修改后需要重新训练或续训，已有权重的动作不会因播放时换了奖励而改变。例如：
+前滚翻的奖励在 `code/env.py` 的 `configure_roulade_rewards()` 中配置，防止用踱步、
+回摆或起伏替代完整动作：
+
+- **几何转角**：从实际姿态跨 ±π 展开转角。向前需要接地且保持翻滚平面；
+  回摆始终扣回，不能利用离地或侧倾关掉回摆计数。30° 以内的试探不付进度分，
+  已领取的角度不能再次领取，整圈的进度奖励封顶。
+- **支撑与起身**：头部支撑奖励只随新的转角前沿支付；末段上升奖励只随新高度支付。
+  翻到末段后又倒回起点，不能继续领取落地正奖励。
+- **完成判定**：从站立出发、头顶支撑、经过倒立、净前滚转角至少 330°，再在站立高度
+  附近双脚触地，躯干倾斜不超过 15°、线速度不超过 0.15 m/s、角速度不超过 1 rad/s、
+  头颈回到默认姿态附近，并连续稳定 0.3 秒，才算成功。每回合完成奖金为 3，
+  未完成每秒扣 0.5。课程中途出生只计恢复成功，不计从站立完成前滚翻。
+- **起身与回正**：保留 260°～330° 的落地渐变门限，以及按高度启用的头颈回正惩罚
+  `roulade_neck_return`（权重 `-1.0`）。落地阻尼 `arrival_damping` 也必须经过头顶支撑、
+  进入末段才启用，避免后期课程在站立起手时惩罚前倾。
+
+PPO 的 `metrics.jsonl` 和 W&B 同时记录 `roulade/standing_success_rate`、
+`roulade/head_contact_rate`、`roulade/mean_max_angle_deg`，以及两类出生的回合数和
+`roulade/recovery_success_rate`。统计范围是本轮采样中结束的回合；某类没有结束回合时
+只记录该类样本数为零，省略对应的比率。判断是否学会完整动作应看站立起点成功率。
+
+修改奖励需要重新训练或续训，已有权重的动作不会因播放时换了奖励而改变。
+已陷入踱步的策略建议先用新目录从头训练，保留原实验用于对照：
 
 ```bash
-# 在原前滚翻权重上额外训练 1000 次，新奖励自动生效
-./continue.sh ./dataset/models/trained/qiangunfan/model_5000.pt 1000
+RL_DUCK_TASK=Mjlab-Roulade-Flat-MicroDuck RL_DUCK_NUM_ENVS=512 RL_DUCK_MAX_ITERATIONS=3000 \
+  ./run.sh train ./dataset/models/trained/qiangunfan-geometric
 
-# 或从头训练，保存到新目录
-RL_DUCK_TASK=Mjlab-Roulade-Flat-MicroDuck RL_DUCK_NUM_ENVS=512 \
-  ./run.sh train ./dataset/models/trained/qiangunfan-head-return
+# 若要沿用原策略，另存一档：从 4000 次续训到 5000 次
+RL_DUCK_TASK=Mjlab-Roulade-Flat-MicroDuck RL_DUCK_MAX_ITERATIONS=5000 \
+  ./run.sh train ./dataset/models/trained/qiangunfan-geometric-resume \
+  --resume ./dataset/models/trained/qiangunfan/model_4000.pt
 ```
+
+前滚翻录像评测固定从站立开始，避免混入已经翻了半圈的课程出生。
+同名 JSON 中的 `roulade_evaluation` 记录完整回合的成功率、头顶支撑率、平均最大转角；
+至少录完一个 5 秒回合才有结果，未完成任何回合时这些统计为 `null`。
+成功率用于判断是否完成动作，奖励分项用于定位问题；仍需结合视频检查动作质量。
+新奖励下的分数不能直接与旧训练曲线比较。
 
 播放和录像会从 checkpoint 读取任务类型。速度任务默认给 `+0.3 m/s` 的固定前进指令，
 `+x` 为鸭嘴方向。训练同时学习前进、后退、侧移与转向；设置 `RL_DUCK_FORCE_CMD=''`
@@ -107,7 +133,7 @@ _DEFAULT_NUM_ENVS = 4096                          # 并行环境数；实测甜�
 
 | 路径 | 里面是什么 |
 |---|---|
-| `code/env.py` | **唯一与机器人有关的文件**：按 `TASK` 取环境配置，补充前滚翻头颈回正奖励，拆 actor / critic 观测 |
+| `code/env.py` | **唯一与机器人有关的文件**：按 `TASK` 取环境配置，配置前滚翻几何进度、防刷分与站稳判定，拆 actor / critic 观测 |
 | `code/model.py` | `ActorCritic`（高斯 actor + critic + 在线观测归一化）与 GAE 工具，三个版本共用 |
 | `code/train_v1_reinforce.py` | REINFORCE：策略梯度 + 常数基线 |
 | `code/train_v2_a2c.py` | A2C：加 critic 基线 + GAE |

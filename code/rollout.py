@@ -203,9 +203,13 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
         debug_vis=False,
     )
     rewards, action_abs_means, frames = [], [], []
+    roulade_episodes = 0
+    roulade_successes = 0
+    roulade_heads = 0
+    roulade_angle_sum = 0.0
     # mjlab 把两类完全不同的东西混在同一个 extras["log"] 字典里，**刷新时机不一样**：
     #
-    #   · `Episode_Reward/*` 是**回合累计**，只在回合结束、环境被重置时才刷新一次。
+    #   · `Episode_Reward/*` 和 `Episode_Metrics/*` 在回合结束、环境被重置时刷新。
     #   · `Metrics/*` 与 `Curriculum/*` 是**逐步**更新的。
     #
     # 先前这里把整个字典按步数求平均，于是走路那档（回合 1000 步、评测只跑 400 步、
@@ -217,9 +221,9 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
     # `Episode_Reward/*` 这一半没有意义 —— 一个字段是"真的零"还是"没刷新过"，
     # 读的人必须能分得出来。
     #
-    # ⚠️ 判断动作有没有学成不要靠这些数（这批任务都是连续奖励，没有成功率指标）——
-    # 判定标准是**看关键帧图**。这里的数只用来做同口径的横向对照。
+    # 前滚翻另记站立起点的完整动作成功率；奖励分项仍然只是诊断信号。
     episode_sums: dict[str, float] = {}
+    episode_metric_sums: dict[str, float] = {}
     step_sums: dict[str, float] = {}
     episode_refreshes = 0
     term_count = 0
@@ -232,11 +236,17 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
         # 初始姿态的混合是在 reset 那一刻按当前档位抽的，reset 之后再改只影响下一个回合。
         check_task_match(env, settings, checkpoint)
         curriculum_step = align_curriculum(env, iteration, settings)
+        if task == "Mjlab-Roulade-Flat-MicroDuck":
+            # 评测完整动作不能混入已经翻了半圈的课程出生，否则只会起身也可能过关。
+            mix = env.unwrapped.curriculum_manager.get_term_cfg("roulade_spawn_mix")
+            mix.params["param_stages"] = [
+                {"step": 0, "params": {"standing_prob": 1.0, "midroll_prob": 0.0}},
+            ]
         obs, _critic_obs = env.reset()
         for _ in range(num_steps):
             with torch.no_grad():
                 actions = model.act_inference(obs)
-            obs, _critic_obs, reward, _done, info = env.step(actions)
+            obs, _critic_obs, reward, done, info = env.step(actions)
             rewards.append(float(reward.mean().detach().cpu()))
             time_outs = info["time_outs"]
             terminated = info["terminated"]
@@ -244,6 +254,13 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
             # 那一次回合结束只算一次，归给"终止"这一类。
             terminated_count += int(terminated.detach().sum().cpu())
             timeout_count += int((time_outs & ~terminated).detach().sum().cpu())
+            if "roulade" in info:
+                outcome = info["roulade"]
+                ended = done & outcome["from_standing"]
+                roulade_episodes += int(ended.sum().cpu())
+                roulade_successes += int((ended & outcome["success"]).sum().cpu())
+                roulade_heads += int((ended & outcome["head_contact"]).sum().cpu())
+                roulade_angle_sum += float(outcome["max_angle_deg"][ended].sum().cpu())
             log = info.get("mjlab_extras", {}).get("log", {})
             if log:
                 term_count += 1
@@ -252,9 +269,10 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
                 episode_refreshes += int(reset_here)
                 for key, value in log.items():
                     scalar = float(value.mean() if hasattr(value, "mean") else value)
-                    if key.startswith("Episode_Reward/"):
+                    if key.startswith(("Episode_Reward/", "Episode_Metrics/")):
                         if reset_here:
-                            episode_sums[key] = episode_sums.get(key, 0.0) + scalar
+                            sums = episode_sums if key.startswith("Episode_Reward/") else episode_metric_sums
+                            sums[key] = sums.get(key, 0.0) + scalar
                     else:
                         step_sums[key] = step_sums.get(key, 0.0) + scalar
             action_abs_means.append(float(actions.detach().abs().mean().cpu()))
@@ -299,8 +317,22 @@ def run_rollout(checkpoint, run_name, num_envs=16, num_steps=400, device="cuda:0
             if episode_refreshes
             else {}
         ),
+        "episode_metrics": (
+            {k: v / episode_refreshes for k, v in sorted(episode_metric_sums.items())}
+            if episode_refreshes else {}
+        ),
         "episode_refreshes": episode_refreshes,
     }
+    if task == "Mjlab-Roulade-Flat-MicroDuck":
+        summary["roulade_evaluation"] = {
+            "start": "standing",
+            "episodes": roulade_episodes,
+            "success_count": roulade_successes,
+            "success_fraction": roulade_successes / roulade_episodes if roulade_episodes else None,
+            "head_contact_fraction": roulade_heads / roulade_episodes if roulade_episodes else None,
+            "mean_max_angle_deg": roulade_angle_sum / roulade_episodes if roulade_episodes else None,
+            "stable_seconds": 0.3,
+        }
     if not frames:
         raise RuntimeError("没有渲染到任何帧，视频未生成")
     fps = float(getattr(env, "metadata", {}).get("render_fps", 50.0))

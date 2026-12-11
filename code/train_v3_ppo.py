@@ -247,7 +247,7 @@ class DuckRolloutDataset(IterableDataset):
         self.num_learning_epochs = num_learning_epochs
         self.num_mini_batches = num_mini_batches
 
-    def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
+    def __iter__(self) -> Iterator[dict]:
         rollout = self.sample_rollout()
         yield from self.iter_mini_batches(rollout)
 
@@ -278,11 +278,15 @@ class DuckRolloutDataset(IterableDataset):
         action_mean_steps = torch.zeros(self.num_steps_per_env, num_envs, self.model.action_dim, device=device)
         action_std_steps = torch.zeros(self.num_steps_per_env, num_envs, self.model.action_dim, device=device)
         reward_sum = 0.0
+        roulade_outcomes = []
 
         for step in range(self.num_steps_per_env):
             with torch.no_grad():
                 actions, log_probs, values, action_means, action_stds = self.model.act(obs, critic_obs)
             next_obs, next_critic_obs, rewards, dones, info = env.step(actions)
+            if "roulade" in info:
+                # 只收已经结束的回合；环境返回的是自动 reset 之前的快照。
+                roulade_outcomes.append({key: value[dones] for key, value in info["roulade"].items()})
             # 日志累加的是**环境给的原始奖励**，不含下面那个超时自举项。
             # v1 没有 critic、也就没有自举项 —— 记原始值，三档的日志才是同一把尺子。
             # 实测口径：velocity-flat 的回合 1000 步、每轮采 24 步 ⇒ 约 0.1% 的
@@ -312,6 +316,27 @@ class DuckRolloutDataset(IterableDataset):
         advantages, returns = compute_gae(reward_steps, done_steps, value_steps, next_value, self.gamma, self.lam)
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1.0e-8)
 
+        episode_metrics = {}
+        if roulade_outcomes:
+            outcomes = {key: torch.cat([batch[key] for batch in roulade_outcomes])
+                        for key in roulade_outcomes[0]}
+            standing = outcomes["from_standing"]
+            recovery = ~standing
+            episode_metrics = {
+                "roulade/standing_episodes": float(standing.sum()),
+                "roulade/recovery_episodes": float(recovery.sum()),
+            }
+            if standing.any():
+                episode_metrics.update({
+                    "roulade/standing_success_rate": float(outcomes["success"][standing].float().mean()),
+                    "roulade/head_contact_rate": float(outcomes["head_contact"][standing].float().mean()),
+                    "roulade/mean_max_angle_deg": float(outcomes["max_angle_deg"][standing].mean()),
+                })
+            if recovery.any():
+                episode_metrics["roulade/recovery_success_rate"] = float(
+                    outcomes["recovery_success"][recovery].float().mean()
+                )
+
         return {
             "obs": obs_steps,
             "critic_obs": critic_obs_steps,
@@ -323,6 +348,7 @@ class DuckRolloutDataset(IterableDataset):
             "action_means": action_mean_steps,
             "action_stds": action_std_steps,
             "reward_mean": torch.tensor(reward_sum / self.num_steps_per_env, device=device),
+            "episode_metrics": episode_metrics,
         }
 
     def iter_mini_batches(self, rollout):
@@ -358,6 +384,7 @@ class DuckRolloutDataset(IterableDataset):
                 selected = indices[start : start + mini_batch_size]
                 mini_batch = {key: value[selected] for key, value in flat.items()}
                 mini_batch["reward_mean"] = reward_mean
+                mini_batch["episode_metrics"] = rollout["episode_metrics"]
                 yield mini_batch
 
 
@@ -493,6 +520,7 @@ class DuckLightningPPO(L.LightningModule):
             "entropy": float(entropy_loss.detach().cpu()),
             "kl": float(kl.detach().cpu()),
             "mirror_loss": float(mirror.detach().cpu()),
+            **mini_batch.get("episode_metrics", {}),
         }
         self.epoch_records.append(record)
         self.log_dict(record, prog_bar=True, on_step=True, on_epoch=False)
