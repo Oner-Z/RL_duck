@@ -30,6 +30,7 @@ from mjlab_microduck.tasks import mdp as microduck_mdp
 # 能在没装仿真器的机器上跑；这里再导一次，是为了 `from env import result_base`
 # 这个既有入口不变（出图那几个脚本都从这里取）。
 from paths import result_base  # noqa: F401
+from walking import configure_stable_walking_head, configure_walking_route
 
 # ============================ 这一轮跑什么 ============================
 # 全仓唯一的任务声明处。改这一行就是换一个动作；结果目录与权重目录都从它派生，
@@ -670,6 +671,8 @@ class DuckEnv:
             )
         cfg = load_env_cfg(task)
         configure_roulade_rewards(cfg, task)
+        configure_stable_walking_head(cfg, task)
+        configure_walking_route(cfg, task)
         cfg.scene.num_envs = num_envs
         cfg.seed = seed
         # 环境之间的摆放间距。每个环境是一份独立的物理世界，间距只影响画面上的偏移
@@ -726,9 +729,13 @@ class DuckEnv:
         forced = os.environ.get("RL_DUCK_FORCE_CMD")
         if forced:
             want = dict(kv.split("=", 1) for kv in forced.split(",") if "=" in kv)
+            cfg.curriculum.pop("standing_envs", None)
             cmds = cfg.commands
             items = cmds.items() if hasattr(cmds, "items") else vars(cmds).items()
             for name, c in list(items):
+                for flag in ("rel_standing_envs", "rel_turn_in_place_envs", "rel_forward_envs", "rel_heading_envs", "rel_world_envs"):
+                    if hasattr(c, flag):
+                        setattr(c, flag, 0.0)
                 r = getattr(c, "ranges", None) if not name.startswith("_") else None
                 if r is None:
                     continue
