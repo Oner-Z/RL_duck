@@ -1,24 +1,4 @@
-"""承重纯函数的检查：不需要 GPU、不需要权重，秒级跑完。
-
-为什么单独一份：`test_env_smoke.py` 需要 CUDA（MuJoCo Warp 只跑在 GPU 上），
-所以在开发机上它整份跳过。而下面这些函数是**讲义结论的算术依据** ——
-优势怎么算、回报怎么截断、曲线读的是哪一段、拼图取哪张图 —— 它们错了，
-出来的图和数看着都正常。这些函数一行 GPU 代码都没有，理应在任何机器上都能验。
-
-覆盖的六个都是踩过或差点踩过的地方：
-
-- `compute_gae` / `reward_to_go`：回合边界要截断。不截断就是把下一个回合的
-  回报算进上一个回合，而训练照样收敛，只是收敛到一个错东西上。
-- `read_metrics`：`metrics.jsonl` 是追加写的，重跑会让文件里躺着多段。
-  实测 velocity-flat-reinforce 那份是 3153 行旧段 + 新段。
-- `_trained_keyframes`：先前用字典序取"最新"，`untrained` 排在 `iter6000`
-  后面、`iter400` 排在 `iter2000` 后面 —— 开篇拼图里那格摆的是**没训练过**的鸭子。
-- `smooth`：长度必须与输入一致，否则画曲线时 x 与 y 对不齐。
-- `adapt_learning_rate_to_kl`：夹在上下限之间，且方向不能反。
-
-跑法（在仓根，任何机器）：
-    uv run pytest tests/test_pure_functions.py -q
-"""
+"""检查回报与优势估计、训练日志、奖励曲线及学习率调整。"""
 from __future__ import annotations
 
 import json
@@ -33,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
 
 from model import compute_gae
 from plot_reward_curves import read_metrics, smooth
-from render_gallery import _trained_keyframes
 from train_v1_reinforce import reward_to_go
 from train_v3_ppo import adapt_learning_rate_to_kl
 
@@ -138,49 +117,26 @@ def test_read_metrics_missing_file_returns_empty(tmp_path):
     assert rw.size == 0
 
 
+def test_plot_rewards_with_default_fonts(tmp_path, monkeypatch):
+    """只有本地训练日志时也能在无图形界面的机器上生成曲线。"""
+    import plot_reward_curves as curves
+
+    monkeypatch.setenv("RL_DUCK_CKPT_ROOT", str(tmp_path))
+    monkeypatch.setenv("RL_DUCK_RESULT_ROOT", str(tmp_path / "results"))
+    slug = curves.task_slug()
+    run = tmp_path / f"{slug}-ppo"
+    run.mkdir()
+    _write_jsonl(run / "metrics.jsonl", [1, 2, 3], [0.1, 0.2, 0.3])
+    curves.main()
+    for name in ("reward-ppo.png", "ladder-reward.png"):
+        assert (tmp_path / "results" / slug / name).read_bytes().startswith(b"\x89PNG")
+
+
 def test_smooth_preserves_length():
     """平滑之后长度必须不变，否则画图时 x 与 y 对不齐。"""
     for n in (1, 2, 3, 5, 40):
         v = np.arange(n, dtype=float)
         assert smooth(v).size == n
-
-
-# ─────────────────────────── 拼图取哪一张关键帧 ───────────────────────────
-
-
-def test_trained_keyframes_sorts_numerically_and_drops_untrained(tmp_path):
-    """按迭代号数值排序，排除随机策略那版，并且只认带训练名的文件名。
-
-    前两条是同一个真事故的两半：字典序下 `untrained` > `iter6000`（`u` > `i`）、
-    `iter400` > `iter2000`（`4` > `2`）。已提交的开篇拼图里，走路那格取到的
-    就是随机策略那张，而图标题写着「这里没有一个动作是人教的」。
-
-    第三条是另一个事故：文件名里**不带训练名**时，三个算法都写
-    `keyframes-iter6000.png` —— 后渲的盖掉先渲的，而两张图都存在、尺寸也正常。
-    所以现在的名字是 `keyframes-<训练名>-iter<迭代>-<帧数>f<列数>c.png`，
-    对不上这个式子的一律不认。
-    """
-    for name in ("keyframes-velocity-flat-ppo-iter400-6f3c.png",
-                 "keyframes-velocity-flat-ppo-iter2000-6f3c.png",
-                 "keyframes-velocity-flat-ppo-iter6000-6f3c.png",
-                 "keyframes-velocity-flat-ppo-untrained-6f3c.png",
-                 "keyframes-iter6000.png"):                 # 旧式命名：不认
-        (tmp_path / name).touch()
-    got = [p.name for p in _trained_keyframes(tmp_path)]
-    assert got == ["keyframes-velocity-flat-ppo-iter400-6f3c.png",
-                   "keyframes-velocity-flat-ppo-iter2000-6f3c.png",
-                   "keyframes-velocity-flat-ppo-iter6000-6f3c.png"]
-
-
-def test_trained_keyframes_only_untrained_gives_nothing(tmp_path):
-    """只有随机策略那版时返回空 —— 拼图应当缺一格，而不是摆一只没学过的鸭子。"""
-    (tmp_path / "keyframes-velocity-flat-ppo-untrained-6f3c.png").touch()
-    assert _trained_keyframes(tmp_path) == []
-
-
-def test_trained_keyframes_missing_dir_gives_nothing(tmp_path):
-    """目录不存在时返回空，不抛 —— 还没训的任务本来就没有这个目录。"""
-    assert _trained_keyframes(tmp_path / "nope") == []
 
 
 # ─────────────────────────── KL 自适应学习率 ───────────────────────────

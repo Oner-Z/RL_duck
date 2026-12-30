@@ -1,15 +1,4 @@
-"""第三版：完整 PPO。
-
-相比 v2 多了三件让训练更稳的关键机制：
-  1. 重要性采样比值的裁剪（clip），允许同一段数据反复用多轮而不跑偏；
-  2. 一段 rollout 切成多个 minibatch、训多个 epoch，样本效率更高；
-  3. 按 KL 散度自适应调整学习率，更新步长自动收放。
-这就是 BeyondMimic 用的那套核心，直接套到 小鸭子任务上。
-
-再加一件只有**部分任务**要的：左右对称的镜像一致性损失（见 `mirror_loss`）。
-奖励表、课程表、域随机化都在环境侧、由 mjlab 内部驱动，训练器免费继承；
-对称性增广是唯一一件在**算法侧**的，环境不会替我们做，必须写在这里。
-"""
+"""PPO 训练。支持按 KL 自适应调整学习率、任务镜像损失和断点续训。"""
 from __future__ import annotations
 
 import argparse
@@ -32,6 +21,7 @@ from env import (
     NUM_ENVS,
     ROULADE_REWARD_VERSION,
     SEED,
+    SITSTAND_TASK,
     TASK,
     DuckEnv,
     task_slug,
@@ -195,20 +185,12 @@ def save_checkpoint(path, model, optimizer, iteration, training_settings, env_st
     优化器状态与 `training_settings` 一起存下来，评测脚本才能凭 checkpoint 自己重建
     出维度一致的网络、并把课程表对齐到同一档，不必再猜环境配置。
 
-    **`training_settings` 不是"全部设置"**（先前这里就是这么写的，不准）：它有
-    run 名、并行环境数、迭代数、每轮步数、存盘间隔、设备、种子、目录、W&B 设置、
-    折扣与 GAE 系数、三个维度、任务 id（v3 另有 minibatch 划分与 symmetry 配置）——
-    但**没有** learning_rate / clip_param / entropy_coef / value_loss_coef /
-    desired_kl 这几个优化侧的超参。它们目前写死在各版本的 `__init__` 里，
-    也就是说：**换了超参重跑，从 checkpoint 分不出这一份是哪套超参训的。**
-    本篇三档对照用的是同一套超参，所以暂时没有代价；要做超参扫描时得先补上。
-
     Args:
         path: 目标文件路径。
         model: 要保存的 `ActorCritic`。
         optimizer: 当前优化器。
         iteration: 当前是第几次迭代。
-        training_settings: 上面列出的那些设置，一并写进文件（不含优化侧超参）。
+        training_settings: 本次训练的任务、采样、网络和优化参数。
         env_steps: 环境实际走过的控制步数，用于精确恢复课程表。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -228,10 +210,7 @@ def save_checkpoint(path, model, optimizer, iteration, training_settings, env_st
 def append_metrics(path, iteration, metrics):
     """把这一迭代的指标追加成一行 JSON。
 
-    为什么不只依赖 W&B：离线 run 的指标写在一个二进制 `.wandb` 文件里，
-    那是内部格式、没有稳定的读接口（实测拿 wandb 的内部 datastore 直接解会
-    DecodeError）。而训练曲线是讲义的交付物之一，不能押在一个读不出来的文件上。
-    一行 JSON 的代价可以忽略，换来的是「不装 wandb、不联网也能出图」。
+    本地曲线直接读取 metrics.jsonl，无需同步 W&B。
 
     Args:
         path: 目标 `.jsonl` 文件路径。
@@ -463,7 +442,7 @@ class DuckLightningPPO(L.LightningModule):
         self.value_loss_coef = 1.0
         self.use_clipped_value_loss = True
         self.clip_param = 0.2
-        self.entropy_coef = 0.01
+        self.entropy_coef = 0.0015 if training_settings.get("sitstand_reward_version") in (2, 3, 4, 5) else 0.01
         self.learning_rate = 1.0e-3
         self.desired_kl = 0.01
         self.latest_lr = self.learning_rate
@@ -560,7 +539,6 @@ class DuckLightningPPO(L.LightningModule):
         # 先前 `if not self.epoch_records: return` 挡在存盘前面：万一最后一轮没产出
         # 记录，最终 checkpoint 就不存了，而 run_training 返回一条死路径 ——
         # 一次三小时的训练「成功」结束、拿不到权重，且不报错。
-        # v1/v2 没有这个问题：它们在 training_step 里存盘，不经过这个钩子。
         # 指标可以缺（那一轮就不 log），权重不能缺。
         if iteration % self.save_interval == 0 or iteration == self.max_iterations:
             self.latest_checkpoint = self.checkpoint_dir / f"model_{iteration}.pt"
@@ -693,7 +671,7 @@ class DuckLightningPPO(L.LightningModule):
 
 def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_interval, device,
                  seed=1, checkpoint_dir=None, wandb_project="rl_duck", wandb_mode="offline",
-                 resume=None):
+                 resume=None, sitstand_head_clear=False):
     """起一次完整训练：建环境、建模型、交给 Trainer 跑完。
 
     Args:
@@ -708,6 +686,7 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         wandb_project: W&B 项目名。
         wandb_mode: W&B 模式，离线跑改成 offline 即可。
         resume: 本仓 PPO checkpoint 路径；恢复网络、归一化、Adam 与课程表进度。
+        sitstand_head_clear: 新坐站实验启用 v5，续训只允许恢复相同版本。
 
     Returns:
         最后一次存盘的 checkpoint 路径。
@@ -764,12 +743,28 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         )
 
     torch.manual_seed(seed)
-    env = DuckEnv(num_envs=num_envs, device=device, seed=seed)
+    options = {}
+    if sitstand_head_clear and TASK != SITSTAND_TASK:
+        raise ValueError("--sitstand-head-clear 仅适用于坐站任务")
+    if TASK == SITSTAND_TASK:
+        version = 5 if sitstand_head_clear else 1
+        if resume_data is not None:
+            version = previous.get("sitstand_reward_version", 1)
+            if sitstand_head_clear and version != 5:
+                raise ValueError("不能把旧版续训当作 v5，请使用新目录从头训练")
+        options.update(sitstand_reward_version=version, sitstand_training=True)
+        print(f"坐站奖励版本 v{version}", flush=True)
+    env = DuckEnv(num_envs=num_envs, device=device, seed=seed, **options)
     if resume_data is not None:
         # 必须在 reset 前对齐，奖励权重和初始姿态分布才会从正确档位开始。
         env.set_curriculum_step(resume_env_steps)
     env.reset()
     policy = ActorCritic(obs_dim=env.obs_dim, critic_obs_dim=env.critic_obs_dim, action_dim=env.action_dim)
+    if options.get("sitstand_reward_version") in (2, 3, 4, 5):
+        noise = {2: 0.24, 3: 0.14, 4: 0.20, 5: 0.24}[options["sitstand_reward_version"]]
+        with torch.no_grad():
+            policy.std.fill_(noise)
+        env.training_metadata["init_noise_std"] = noise
     policy.to(env.device)
     if resume_data is not None:
         # state_dict 也包含 running normalization，不只 actor/critic 的网络权重。
@@ -779,6 +774,7 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
     symmetry_cfg = task_symmetry_cfg(env.task)
 
     training_settings = {
+        **env.training_metadata,
         "run_name": run_name, "num_envs": num_envs, "max_iterations": max_iterations,
         "num_steps_per_env": num_steps_per_env, "save_interval": save_interval, "device": device,
         "seed": seed, "checkpoint_dir": str(checkpoint_dir), "wandb_project": wandb_project,
@@ -797,6 +793,11 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
                                training_settings, wandb_project, wandb_mode, symmetry_cfg,
                                start_iteration=start_iteration,
                                optimizer_state=resume_data["optimizer"] if resume_data is not None else None)
+    training_settings.update(
+        algo="ppo", learning_rate=model.learning_rate, entropy_coef=model.entropy_coef,
+        value_loss_coef=model.value_loss_coef,
+        clip_param=model.clip_param, desired_kl=model.desired_kl,
+    )
     trainer = L.Trainer(
         accelerator="gpu" if device != "cpu" and torch.cuda.is_available() else "cpu",
         devices=1,
@@ -817,22 +818,22 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
 
 
 def main():
-    """按课堂预算跑一次完整 PPO 训练。"""
+    """按当前配置运行完整 PPO 训练。"""
     parser = argparse.ArgumentParser(description="训练小鸭子 PPO 策略，支持从 checkpoint 续训")
     parser.add_argument("--save-dir", type=Path, help="权重与日志保存目录（直接写入此目录）")
     parser.add_argument("--resume", type=Path, help="从已有 PPO model_*.pt 继续训练")
+    parser.add_argument("--sitstand-head-clear", action="store_true",
+                        help="坐站 v5，头部触地时扣分并取消姿态正奖励")
     args = parser.parse_args()
     checkpoint = run_training(
         checkpoint_dir=args.save_dir,
         resume=args.resume,
+        sitstand_head_clear=args.sitstand_head_clear,
         run_name=f"{task_slug()}-ppo",
         num_envs=NUM_ENVS,
         seed=SEED,
         max_iterations=MAX_ITERATIONS,
         num_steps_per_env=24,
-        # 存盘间隔可按进程覆盖。默认 200 是给完整训练用的；
-        # 而"进化视频"要的是**最早那两百次迭代**里的样子 ——
-        # 学会站、学会迈第一步全发生在那段，200 这个间隔一张都没留下。
         save_interval=int(os.environ.get("RL_DUCK_SAVE_INTERVAL") or 200),
         device="cuda:0",
         wandb_project="rl_duck",

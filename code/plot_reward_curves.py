@@ -1,38 +1,4 @@
-"""把三级阶梯的训练曲线画成一张对照图。
-
-数据读每个 run 目录下的 `metrics.jsonl`（训练时逐迭代追加的那份）。**不读 W&B 的
-离线目录**，理由要说准，因为这里有个容易过度概括的坑：
-
-· **还没 `wandb sync` 的离线 run**，`files/` 里只有 `requirements.txt`，
-  指标全在二进制 `run-*.wandb` 里；`wandb-history.jsonl` 这个文件名**从来不存在**
-  （那是旧版 W&B 的格式）。本脚本先前正是照它去读，于是"一条曲线都没读到"
-  却仍然退 0，看着像"你还没训练"。
-· **`wandb sync` 之后**，同一个目录里会多出 `config.yaml` / `wandb-metadata.json` /
-  `wandb-summary.json`。实测（velocity-flat-ppo 那档 sync 之后）`config.yaml` 里
-  确实有 `num_envs: 4096` 与 `num_steps_per_env: 24` —— **它是一条可用的来源，
-  而且不需要 torch。** 先前这段注释写"config.yaml 一个都不存在"，那句话只对
-  没 sync 的 run 成立，写成通则就是过度概括。
-
-仍然选 checkpoint 而不选 `config.yaml` 的理由：**sync 是收尾动作**，训练刚跑完、
-还没 sync 的时候也要能出图；而 checkpoint 从第一次存盘起就在，且它正是评测那条
-路径已经在读的同一个文件。⇒ 一份数据一个来源，不必为了省一次 torch.load 再引入
-一条"要看是否 sync 过"的分支。
-
-**判据不能建在一个不存在的文件上** —— 这条教训成立，只是原因不是"config.yaml 不存在"，
-而是"`wandb-history.jsonl` 这个名字压根不属于当前版本的 W&B"。
-
-横轴用**环境步数**而不是墙钟：墙钟依赖当时跑在哪张卡上、有没有别的任务在抢，
-换台机器数字就变；环境步数是算法本身消耗的经验量，跨机器可比。换算所需的
-`num_envs` / `num_steps_per_env` 从**该 run 自己的 checkpoint** 里读
-（`save_checkpoint` 把 `training_settings` 一并存了进去），不用当前进程的环境变量 ——
-批量跑时每档的 `RL_DUCK_NUM_ENVS` 可以不同，拿当前值去换算会整倍数地算错，
-而且图照样画得出来、看不出错。
-
-讲义对应：5.6 / 6.5 节（各自的曲线）、7.7 节（三个算法同台）。
-
-跑法（在仓根，训完之后）：
-    uv run python code/plot_reward_curves.py
-"""
+"""从各实验的 metrics.jsonl 生成奖励曲线，按 checkpoint 中的并行数和采样步数换算横轴。"""
 from __future__ import annotations
 
 import json
@@ -46,47 +12,16 @@ import torch
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib import font_manager
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from env import NUM_ENVS, result_base, task_slug
 
-# 三个版本在图上的固定顺序与颜色。顺序就是讲义里的演进顺序，别按字母排。
 ALGOS = (
     ("reinforce", "v1 REINFORCE", "#9e9e9e"),
     ("a2c", "v2 A2C", "#1f77b4"),
     ("ppo", "v3 PPO", "#d62728"),
 )
 NUM_STEPS_PER_ENV = 24  # 与三份 train 脚本的 main() 一致；读不到 run 自己的设置时的回落值
-
-
-def use_project_font():
-    """把讲义指定的字体装进 matplotlib；取不到就报错停下。
-
-    不回落系统字体是有原因的：回落之后图**照样渲出来**、脚本**照样退 0**，
-    只是中文变成另一套字形，跟书里其它图不一致 —— 这种错要到排版时才看得见。
-
-    Raises:
-        RuntimeError: `XBOTICS_FIG_FONT` 没设，或者指向的文件不存在。
-    """
-    path = os.environ.get("XBOTICS_FIG_FONT", "")
-    if not path or not Path(path).is_file():
-        raise RuntimeError(
-            "出图字体取不到：请把 XBOTICS_FIG_FONT 指向那份合并字体（西文 Times New Roman + 中文宋体）。"
-            f"当前值 = {path!r}"
-        )
-    font_manager.fontManager.addfont(path)
-    family = font_manager.FontProperties(fname=path).get_name()
-    plt.rcParams["font.family"] = family
-    plt.rcParams["axes.unicode_minus"] = False
-# **数学符号用 STIX。** 两件事分开看：
-    # ① `font.family` 管不到 `$...$` —— mathtext 默认走 DejaVu，图上的 $a_t$
-    #    与周围的宋体/Times 正文不是一套字；
-    # ② 把 mathtext 指到这份合并体（custom）能让字形对上，但那份字体没有斜体面，
-    #    变量会渲成**直立**的，而 PDF 正文里 xelatex 把 $a_t$ 渲成斜体 —— 两边又不一致。
-    # STIX 是按 Times 度量设计的数学字体，斜体、字重、笔画粗细都与 Times 正文匹配，
-    # 是这类"中文正文 + Times 西文 + 行内公式"排版的标准解。
-    plt.rcParams["mathtext.fontset"] = "stix"
 
 
 def read_metrics(run_dir: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -166,21 +101,12 @@ def smooth(values: np.ndarray, window: int = 21) -> np.ndarray:
 
 
 def main():
-    """出两张图：三个算法同台，以及各自单独一张。
-
-    Raises:
-        SystemExit: 三档一条曲线都没读到 —— 这时候不能退 0，否则"图没出来"会被
-            当成"训练还没跑"，而真正的原因（路径不对、文件名对不上）不会有人去查。
-    """
-    use_project_font()
+    """生成各算法的独立曲线和对照图。"""
     slug = task_slug()
     ckpt_root = Path(
         os.environ.get("RL_DUCK_CKPT_ROOT")
         or Path(os.environ["DATASETS_ROOT"]) / "models" / "trained" / "rl_duck"
     )
-    # 落点与其它出图脚本共用一处（`env.result_base()`，认 RL_DUCK_RESULT_ROOT）。
-    # 先前这里写死了仓内 result/：给了环境变量之后，曲线写进仓内、
-    # 而收件的 collect_delivery 去仓外找，于是报"三张图缺失"。
     out_dir = result_base() / slug
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -217,11 +143,9 @@ def main():
     if not series:
         raise SystemExit(f"三档一条曲线都没读到，检查 {ckpt_root} 下有没有 {slug}-* 的 run 目录")
 
-    # 横轴要可比，前提是三档的「每迭代环境步数」一致；不一致就说出来，别让读者以为同预算。
     factors = {int(s[0][1] - s[0][0]) if s[0].size > 1 else 0 for s in series.values()}
     if len(factors) > 1:
-        print(f"⚠ 三档的每迭代环境步数不一致：{sorted(factors)} —— 横轴仍可比，但"
-              f"「同一份预算」这句话在讲义里要改。")
+        print(f"各组每轮环境步数不同，比较时请以横轴为准。各组步数为 {sorted(factors)}")
 
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=200)
     for algo, _label, _color in ALGOS:
@@ -230,10 +154,8 @@ def main():
         env_steps, rewards, label, color = series[algo]
         ax.plot(env_steps, rewards, color=color, alpha=0.22, linewidth=0.8)
         ax.plot(env_steps, smooth(rewards), color=color, linewidth=1.8, label=label)
-    ax.set_xlabel("环境步数")
-    ax.set_ylabel("每步平均奖励")
-    # 图上不写标题：图题是正文那一行的事，烧进 PNG 之后排版换了就动不了，
-    # 而且与图题逐字重复。哪条线是哪个算法由图例说明。
+    ax.set_xlabel("Environment steps")
+    ax.set_ylabel("Mean reward per step")
     ax.legend(frameon=False)
     ax.grid(alpha=0.25, linewidth=0.5)
     fig.tight_layout()
@@ -246,9 +168,8 @@ def main():
         fig, ax = plt.subplots(figsize=(5.4, 3.4), dpi=200)
         ax.plot(env_steps, rewards, color=color, alpha=0.22, linewidth=0.8)
         ax.plot(env_steps, smooth(rewards), color=color, linewidth=1.8)
-        ax.set_xlabel("环境步数")
-        ax.set_ylabel("每步平均奖励")
-        # 不烧标题：单档曲线是哪一档，正文的图题里写着。
+        ax.set_xlabel("Environment steps")
+        ax.set_ylabel("Mean reward per step")
         ax.grid(alpha=0.25, linewidth=0.5)
         fig.tight_layout()
         single = out_dir / f"reward-{algo}.png"

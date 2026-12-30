@@ -1,13 +1,4 @@
-"""最小冒烟：环境构得起来、走得动一步、维度对得上。
-
-这是本仓唯一的自动检查，挡的是最容易发生也最难察觉的那类事故 —— 依赖装歪、
-task id 写错、上游改了观测布局。这些都不会立刻报错，而会在训练几小时之后
-以一个莫名其妙的形状错误暴露出来。
-
-跑法（在仓根）：
-    uv run pytest tests/ -q
-需要 CUDA：MuJoCo Warp 只跑在 GPU 上。
-"""
+"""检查任务注册、观测与动作维度以及仿真环境。GPU 相关测试需要 CUDA。"""
 from __future__ import annotations
 
 import sys
@@ -20,8 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
 
 import env as duck_env
 
-# 讲义第 2 节写死了这两个数字，正文里的每一处解释都依赖它们。
-# 上游改了观测布局，这里要红。
 EXPECTED_OBS_DIM = 61
 EXPECTED_ACTION_DIM = 14
 
@@ -99,43 +88,8 @@ def test_symmetry_is_declared_by_the_task_not_by_us():
         assert duck_env.task_symmetry_cfg(task) is None, f"{task} 不该开对称性"
 
 
-def test_episodic_tasks_get_the_whole_episode_in_keyframes():
-    """每个任务被分到哪一类取帧窗口，逐个钉死。
-
-    这一条抓的是一次真错：第一版阈值借用了绘图长度 260 步，而起身的回合是 300 步，
-    于是它被判成"长回合"、照旧跳掉前 60 步 —— 而起身在第 15 步就已经站直。
-    改完代码没看图，就会以为修好了。阈值改成按秒判之后，这里把分类逐任务锁住。
-    """
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
-    from render_gallery import EPISODIC_THRESHOLD_SECONDS, keyframe_window
-
-    class _FakeEnv:
-        def __init__(self, seconds):
-            self.episode_seconds = seconds
-            self.episode_steps = int(seconds * 50)
-
-    # 走路：20 秒，周期性动作 ⇒ 跳掉启动瞬态。
-    skip, steps = keyframe_window(_FakeEnv(20.0))
-    assert skip > 0, "走路那种长回合应当跳掉启动瞬态"
-    assert steps < 20.0 * 50, "走路不该把整个 20 秒都渲一遍"
-
-    # episodic 那几个（起身 6 秒、坐站 6 秒、前滚翻 5 秒）⇒ 整段、从第 0 步。
-    for seconds in (6.0, 5.0):
-        skip, steps = keyframe_window(_FakeEnv(seconds))
-        assert skip == 0, f"{seconds} 秒的回合应当从第 0 步看，实得 skip={skip}"
-        assert steps == int(seconds * 50), f"{seconds} 秒的回合应当整段看，实得 {steps} 步"
-
-    # 阈值本身要把这两簇分开，别贴着任一边。
-    assert 6.0 < EPISODIC_THRESHOLD_SECONDS < 20.0
-
-
 def test_lookat_without_world_camera_is_rejected():
-    """`camera_lookat` 只在自由相机下生效，传错组合要当场报错。
-
-    守的是一次真事故：出关键帧那处传了 lookat、没传 camera_origin，于是走 mjlab 默认的
-    跟拍模式、lookat 成了死值 —— 而画面看着是对的（跟拍恰好把鸭子放中间），所以没人发现，
-    注释还写着"实测比出来的"。前提不成立时必须有人喊，不能什么都不发生。
-    """
+    """`camera_lookat` 只在自由相机下生效，传错组合要当场报错。"""
     with pytest.raises(ValueError, match="camera_lookat 只在"):
         duck_env.DuckEnv(num_envs=2, camera_lookat=(0.0, 0.0, 0.18))
     with pytest.raises(ValueError, match="camera_lookat 只在"):

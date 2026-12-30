@@ -1,11 +1,4 @@
-"""小鸭子三个版本共用的模型与优势估计工具。
-
-`ActorCritic` 是一个普通的 PyTorch 模型（不含任何训练逻辑），训练生命周期交给各
-`train_v*.py` 里的 LightningModule；`compute_gae` 是 v2/v3 用来把时序差分残差
-平滑成优势的工具函数，v1 不用它。
-
-讲义对应：5.5 节（v1 代码走读）、6.3 节（GAE 的式子）、6.4 节（v2 代码走读）。
-"""
+"""共用的 ActorCritic 网络、观测归一化和广义优势估计（GAE）。"""
 from __future__ import annotations
 
 import torch

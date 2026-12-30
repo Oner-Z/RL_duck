@@ -16,6 +16,7 @@ def main() -> None:
     parser.add_argument("checkpoint", type=Path, help="权重文件路径（model_*.pt）")
     parser.add_argument("output", nargs="?", type=Path, help="输出 .mp4 路径；默认在权重旁的 videos/ 中")
     parser.add_argument("--seconds", type=float, help="录像秒数，默认 8 秒（400 步）")
+    parser.add_argument("--roller-assist", action="store_true", help="轮滑直行时开启航向辅助")
     args = parser.parse_args()
     checkpoint = args.checkpoint.expanduser().resolve()
     if not checkpoint.is_file():
@@ -38,7 +39,7 @@ def main() -> None:
     print(f"加载权重：{checkpoint}", flush=True)
     print(f"录像 {steps / 50:g} 秒，保存到：{output}", flush=True)
     run_rollout(checkpoint, output.stem, num_envs=1, num_steps=steps,
-                output_path=output, demo_forward=True)
+                output_path=output, demo_forward=True, roller_assist=args.roller_assist)
     print(f"视频已保存：{output}")
     print(f"评测摘要：{output.with_suffix('.json')}")
 

@@ -1,12 +1,4 @@
-"""第二版：A2C（带基线的策略梯度）。
-
-相比 v1 多了一个 critic：用它估计的状态价值做基线，并用 GAE 算优势，
-显著降低梯度方差，学得比 v1 稳、比 v1 快。
-但相比 v3 仍然“朴素”：
-  - 一段数据只用一遍（单 epoch、单 minibatch），不做重要性采样裁剪；
-  - 学习率固定，不按 KL 自适应。
-所以面对 小鸭子这种较难的任务，它会比完整 PPO 更不稳、上限更低。
-"""
+"""A2C 训练。用 critic 估计状态价值，通过 GAE 计算优势。"""
 from __future__ import annotations
 
 import json
@@ -49,20 +41,12 @@ def save_checkpoint(path, model, optimizer, iteration, training_settings):
     优化器状态与 `training_settings` 一起存下来，评测脚本才能凭 checkpoint 自己重建
     出维度一致的网络、并把课程表对齐到同一档，不必再猜环境配置。
 
-    **`training_settings` 不是"全部设置"**（先前这里就是这么写的，不准）：它有
-    run 名、并行环境数、迭代数、每轮步数、存盘间隔、设备、种子、目录、W&B 设置、
-    折扣与 GAE 系数、三个维度、任务 id（v3 另有 minibatch 划分与 symmetry 配置）——
-    但**没有** learning_rate / clip_param / entropy_coef / value_loss_coef /
-    desired_kl 这几个优化侧的超参。它们目前写死在各版本的 `__init__` 里，
-    也就是说：**换了超参重跑，从 checkpoint 分不出这一份是哪套超参训的。**
-    本篇三档对照用的是同一套超参，所以暂时没有代价；要做超参扫描时得先补上。
-
     Args:
         path: 目标文件路径。
         model: 要保存的 `ActorCritic`。
         optimizer: 当前优化器。
         iteration: 当前是第几次迭代。
-        training_settings: 上面列出的那些设置，一并写进文件（不含优化侧超参）。
+        training_settings: 本次训练的任务、采样、网络和优化参数。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -79,10 +63,7 @@ def save_checkpoint(path, model, optimizer, iteration, training_settings):
 def append_metrics(path, iteration, metrics):
     """把这一迭代的指标追加成一行 JSON。
 
-    为什么不只依赖 W&B：离线 run 的指标写在一个二进制 `.wandb` 文件里，
-    那是内部格式、没有稳定的读接口（实测拿 wandb 的内部 datastore 直接解会
-    DecodeError）。而训练曲线是讲义的交付物之一，不能押在一个读不出来的文件上。
-    一行 JSON 的代价可以忽略，换来的是「不装 wandb、不联网也能出图」。
+    本地曲线直接读取 metrics.jsonl，无需同步 W&B。
 
     Args:
         path: 目标 `.jsonl` 文件路径。
@@ -104,6 +85,10 @@ class DuckRolloutDataset(IterableDataset):
         self.num_steps_per_env = num_steps_per_env
         self.gamma = gamma
         self.lam = lam
+
+    def __len__(self):
+        """每轮只用一个整批，避免 Lightning 为探测长度多采一段轨迹。"""
+        return 1
 
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
         yield self.sample_rollout()
@@ -280,10 +265,16 @@ class DuckLightningA2C(L.LightningModule):
         self.log_dict(metrics, prog_bar=True, on_step=True, on_epoch=False)
         wandb.log(metrics, step=iteration)
         append_metrics(self.checkpoint_dir / "metrics.jsonl", iteration, metrics)
+        return loss
+
+    def on_train_epoch_end(self):
+        """等 Lightning 完成本轮 Adam 更新，再像 PPO 一样保存权重和真实课程步数。"""
+        iteration = self.current_epoch + 1
         if iteration % self.save_interval == 0 or iteration == self.max_iterations:
             self.latest_checkpoint = self.checkpoint_dir / f"model_{iteration}.pt"
-            save_checkpoint(self.latest_checkpoint, self.model, self.optimizer, iteration, self.training_settings)
-        return loss
+            steps = self.trainer.datamodule.env.unwrapped.common_step_counter
+            save_checkpoint(self.latest_checkpoint, self.model, self.optimizer, iteration,
+                            {**self.training_settings, "env_steps": int(steps)})
 
     def teardown(self, stage):
         """训练结束后收尾，把 W&B run 正常关掉。
@@ -327,6 +318,7 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
     policy.to(env.device)
 
     training_settings = {
+        **env.training_metadata,
         "run_name": run_name, "num_envs": num_envs, "max_iterations": max_iterations,
         "num_steps_per_env": num_steps_per_env, "save_interval": save_interval, "device": device,
         "seed": seed, "checkpoint_dir": str(checkpoint_dir), "wandb_project": wandb_project,
@@ -341,6 +333,10 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
     data = DuckData(env, policy, num_steps_per_env, gamma, lam)
     model = DuckLightningA2C(policy, run_name, max_iterations, save_interval, checkpoint_dir,
                                training_settings, wandb_project, wandb_mode)
+    training_settings.update(
+        algo="a2c", learning_rate=model.learning_rate, entropy_coef=model.entropy_coef,
+        value_loss_coef=model.value_loss_coef,
+    )
     trainer = L.Trainer(
         accelerator="gpu" if device != "cpu" and torch.cuda.is_available() else "cpu",
         devices=1,
@@ -353,12 +349,15 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         enable_progress_bar=True,
         log_every_n_steps=1,
     )
-    trainer.fit(model, data)
+    try:
+        trainer.fit(model, data)
+    finally:
+        env.close()
     return model.latest_checkpoint
 
 
 def main():
-    """按课堂预算跑一次 A2C 训练。"""
+    """按当前配置运行 A2C 训练。"""
     checkpoint = run_training(
         checkpoint_dir=training_checkpoint_dir(),
         run_name=f"{task_slug()}-a2c",
@@ -366,7 +365,7 @@ def main():
         seed=SEED,
         max_iterations=MAX_ITERATIONS,
         num_steps_per_env=24,
-        save_interval=200,
+        save_interval=int(os.environ.get("RL_DUCK_SAVE_INTERVAL") or 200),
         device="cuda:0",
         wandb_project="rl_duck",
         wandb_mode="offline",

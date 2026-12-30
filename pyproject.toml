@@ -1,17 +1,7 @@
-# RL_duck 的唯一环境根。
-#
-# 这个仓故意与 handbook 那九讲的环境分开：小鸭子的训练环境钉 mjlab 1.3.0 + torch 2.9.1，
-# 九讲那套钉 mjlab >=1.4,<1.5 + torch 2.8.0，装不进同一个环境。独立仓 + 独立环境让这件事
-# 变成非问题，也不用去动已经验证过的九讲。
-#
-# 装法（在本目录）：
-#   uv sync
-# 跑法：
-#   uv run python code/train_v1_reinforce.py
 [project]
 name = "rl-duck"
 version = "0.1.0"
-description = "小鸭子强化学习入门：REINFORCE → A2C → PPO，一套算法换几个动作"
+description = "MicroDuck 强化学习训练、评测与仿真"
 # <3.13：上游 microduck_rl 经 bam 钉了 requires-python <3.13，跟着它走。
 requires-python = ">=3.12, <3.13"
 dependencies = [
@@ -23,7 +13,6 @@ dependencies = [
     "wandb",
     "matplotlib",
     "numpy",
-    # rollout 录像与关键帧序列（与 handbook 的 rollout.py 用同一个库，代码才好逐字复用）
     "mediapy",
     # 镜像增广函数按 TensorDict 收发观测组，所以 train_v3 直接 import 它。
     # 它同时也是 mjlab 的传递依赖 —— 但传递依赖不是声明：mjlab 哪天不再需要它，
@@ -37,30 +26,6 @@ dependencies = [
 # ruff 也进 dev：判据要跟着仓库走，不能靠敲命令的人记得 `--with ruff`。
 dev = ["pytest", "ruff"]
 
-# ─────────────────────────────────────────────────────────────────────────────
-# ruff —— 判据从主仓 experiment_main_v1/pyproject.toml 的 canonical 配置搬过来。
-#
-# 为什么非配不可：没有 `[tool.ruff]` 时 `ruff check` 只跑默认那四组（E4/E7/E9/F），
-# 于是"全绿"这句话字面上不成立 —— 它绿的是一份**没人选定**的判据。
-# 实测：换上 canonical 之后立刻多出 7 条 ARG002，其中一条不是风格问题
-# （`on_before_optimizer_step` 丢掉 Lightning 传进来的 optimizer，见那个函数的注释）。
-# 一份会被学员照抄工程规矩的材料，判据不能是"默认值"。
-#
-# 与主仓的差异，逐条列清（先前这里写"唯一差异是 target-version"，那句话不成立）：
-#   · `target-version = "py312"` 而非主仓的 py311 —— 本仓 `requires-python` 钉
-#     >=3.12,<3.13（上游 microduck_rl 经 bam 钉的）。这是解释器版本的事实，不是口径分歧。
-#   · 没搬 `extend-exclude = ["vendored"]` —— 本仓没有 vendored/，
-#     留着就是给一条不存在的路径配规则。
-#   · **没搬主仓的 `[tool.pyright]` / `[tool.vulture]` / `[tool.pytest.ini_options]`
-#     三整节。** 后果要说清：本仓的收尾判据目前只有 ruff 一件，vulture 与类型检查
-#     在这里根本没跑过；照抄主仓那份 vulture 配置也不够，本仓多出四个 Lightning
-#     生命周期钩子（`on_train_epoch_start` 一类）需要进 ignore_names。
-#     这是**已知的判据缺口**，写在这里以免"ruff 全绿"被读成"判据齐全"。
-#   · 不配 `[tool.ruff.lint.pydocstyle]`：`select` 里没有 `D`，配了不生效 ——
-#     先前那节 `convention = "google"` 就是一条不起作用的配置。真开 `D` 是 137 条，
-#     其中 121 条是 D415（"首行须以句号结尾"）被中文句号"。"触发的假阳，
-#     所以本仓的 docstring 规范靠 CODING_STANDARDS.md 与复核执行，不靠 ruff。
-# ─────────────────────────────────────────────────────────────────────────────
 [tool.ruff]
 line-length = 100
 target-version = "py312"

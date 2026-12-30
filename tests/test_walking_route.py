@@ -1,10 +1,12 @@
 """Route control must correct drift without erasing requested turns."""
-from types import SimpleNamespace
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
 import torch
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'code'))
-from walking import RouteVelocityCommand, configure_walking_route, TASK
+from walking import TASK, RouteVelocityCommand, configure_walking_route
 
 
 def controller(yaw=0., y=0., turn=0.):
@@ -52,7 +54,8 @@ def test_configuration_keeps_observation_layout_and_other_tasks():
     observations = repr(cfg.observations)
     configure_walking_route(cfg, TASK)
     assert repr(cfg.observations) == observations
-    assert 'route_heading' in cfg.rewards and 'route_cross_track' in cfg.rewards
+    assert 'route_heading' in cfg.rewards
+    assert 'route_cross_track' in cfg.rewards
     other = load_env_cfg('Mjlab-Roulade-Flat-MicroDuck')
     before = repr(other)
     configure_walking_route(other, 'Mjlab-Roulade-Flat-MicroDuck')

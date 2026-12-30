@@ -17,6 +17,58 @@ from model import ActorCritic
 from rollout import align_curriculum
 
 
+@pytest.mark.parametrize(("resume_version", "head_clear"), [(None, False), (4, False), (None, True), (5, False)])
+def test_sitstand_ppo_preserves_selected_reward_profile(
+    tmp_path, monkeypatch, resume_version, head_clear,
+):
+    """比较交给仿真器的实际配置，避免新训练再次覆盖官方奖励与课程表。"""
+    import env
+    from mjlab.tasks.registry import load_env_cfg
+
+    task = env.SITSTAND_TASK
+    monkeypatch.setattr(ppo, "TASK", task)
+    monkeypatch.setattr(ppo, "DuckEnv", partial(env.DuckEnv, task=task))
+    monkeypatch.delenv("RL_DUCK_FORCE_CMD", raising=False)
+    source = None
+    if resume_version is not None:
+        source = tmp_path / "model_1.pt"
+        settings = {
+            "task": task, "sitstand_reward_version": resume_version, "env_steps": 24,
+            "num_steps_per_env": 24, "num_learning_epochs": 5, "num_mini_batches": 4,
+            "gamma": 0.99, "lam": 0.95,
+        }
+        torch.save({"iteration": 1, "training_settings": settings}, source)
+
+    class ConfigChecked(Exception):
+        pass
+
+    def check_config(cfg, **kwargs):
+        if head_clear or resume_version == 5:
+            assert "head_floor" in cfg.rewards
+            assert "joint_target_excess" in cfg.rewards
+            assert "posture_composite" in cfg.rewards
+            assert cfg.actions["joint_pos"].clip is not None
+            assert cfg.curriculum == load_env_cfg(task).curriculum
+        elif resume_version is None:
+            official = load_env_cfg(task)
+            assert cfg.rewards == official.rewards
+            assert cfg.curriculum == official.curriculum
+            assert cfg.commands["twist"] == official.commands["twist"]
+            assert cfg.terminations == official.terminations
+        else:
+            assert "command_transition" in cfg.rewards
+            assert "fall_end" in cfg.rewards
+        raise ConfigChecked
+
+    monkeypatch.setattr(env, "ManagerBasedRlEnv", check_config)
+    with pytest.raises(ConfigChecked):
+        ppo.run_training(
+            run_name="sitstand", num_envs=4, max_iterations=2, num_steps_per_env=24,
+            save_interval=1, device="cpu", checkpoint_dir=tmp_path, resume=source,
+            sitstand_head_clear=head_clear,
+        )
+
+
 class _CountingEnv:
     """记录 reset 时课程表的进度，提供连续观测和奖励。"""
 
@@ -24,6 +76,7 @@ class _CountingEnv:
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.task = ppo.TASK
+        self.training_metadata = {}
         self.obs_dim, self.critic_obs_dim, self.action_dim = 3, 4, 2
         self.steps = 0
         self.reset_steps = None
@@ -243,3 +296,39 @@ def test_invalid_resume_is_rejected_before_creating_environment(
             num_steps_per_env=24, save_interval=200, device="cpu",
             checkpoint_dir=tmp_path / "continued", resume=source,
         )
+
+
+@pytest.mark.parametrize("algo", ["reinforce", "a2c", "ppo"])
+def test_walking_budget_and_post_update_checkpoint(tmp_path, monkeypatch, algo):
+    """相同环境交互数，整批算法每轮一步，PPO 每轮 5×4 步。"""
+    import importlib
+
+    import compare_walking as comparison
+
+    trainer = importlib.import_module(comparison.TRAINERS[algo].removesuffix(".py"))
+    env = _CountingEnv(num_envs=4, device="cpu", seed=1)
+    env.task = comparison.TASK
+    monkeypatch.setattr(trainer, "DuckEnv", lambda **kwargs: env)
+    monkeypatch.setattr(trainer, "ActorCritic",
+                        partial(ActorCritic, actor_hidden_dims=(8,), critic_hidden_dims=(8,)))
+    monkeypatch.setattr(trainer.wandb, "init", lambda **kwargs: SimpleNamespace(finish=lambda: None))
+    monkeypatch.setattr(trainer.wandb, "log", lambda *args, **kwargs: None)
+    output = trainer.run_training(
+        run_name=algo, num_envs=4, max_iterations=3, num_steps_per_env=4,
+        save_interval=2, device="cpu", checkpoint_dir=tmp_path,
+    )
+    assert env.closed
+    assert env.steps == 12
+    assert output == tmp_path / "model_3.pt"
+    for iteration in (2, 3):
+        data = torch.load(tmp_path / f"model_{iteration}.pt", weights_only=True)
+        common, updates = comparison.check_budget(data, algo, iteration)
+        assert updates == iteration * (20 if algo == "ppo" else 1)
+        assert common["env_steps"] == iteration * 4
+        assert data["actor_critic"]["actor_count"].item() == iteration * 16
+        assert common["gamma"] == pytest.approx(.99)
+        assert common["entropy_coef"] == pytest.approx(.01)
+        assert common["learning_rate"] == pytest.approx(.001)
+        data["training_settings"]["env_steps"] += 4
+        with pytest.raises(ValueError, match="采样步数"):
+            comparison.check_budget(data, algo, iteration)

@@ -1,11 +1,22 @@
 """World-referenced walking goals with a velocity interface compatible with old actors."""
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 
 import torch
 from mjlab.managers import RewardTermCfg
 from mjlab_microduck.tasks import mdp
 
 TASK = "Mjlab-Velocity-Flat-MicroDuck"
+
+
+def walking_settings(cfg, forced_command):
+    """在 mjlab 开始更改实时权重前保存初始设置，便于排查跨实验差异。"""
+    return {
+        "forced_command": forced_command or None,
+        "twist": asdict(cfg.commands["twist"]),
+        "head_ranges": cfg.commands["head_pose"].ranges,
+        "reward_weights": {name: term.weight for name, term in cfg.rewards.items()},
+        "curriculum": {name: term.params for name, term in cfg.curriculum.items()},
+    }
 
 
 def wrap(angle):
