@@ -59,6 +59,9 @@ from sitstand import (  # noqa: F401
     configure_sitstand_v3,
     configure_sitstand_v4,
     configure_sitstand_v5,
+    configure_sitstand_v6,
+    configure_sitstand_v7,
+    configure_sitstand_v8,
     sitstand_balanced,
     sitstand_cos_tilt,
     sitstand_excess,
@@ -201,7 +204,13 @@ class DuckEnv:
             )
         cfg = load_env_cfg(task)
         # v1 直接使用注册表里的官方奖励与课程表，v2–v4 仅用于兼容旧实验。
-        if sitstand_reward_version == 5 and task == SITSTAND_TASK:
+        if sitstand_reward_version == 8 and task == SITSTAND_TASK:
+            configure_sitstand_v8(cfg, sitstand_training)
+        elif sitstand_reward_version == 7 and task == SITSTAND_TASK:
+            configure_sitstand_v7(cfg, sitstand_training)
+        elif sitstand_reward_version == 6 and task == SITSTAND_TASK:
+            configure_sitstand_v6(cfg, sitstand_training)
+        elif sitstand_reward_version == 5 and task == SITSTAND_TASK:
             configure_sitstand_v5(cfg)
         elif sitstand_reward_version in (2, 3, 4) and task == SITSTAND_TASK:
             configure_sitstand(cfg)
@@ -304,7 +313,7 @@ class DuckEnv:
             )
         resolved_device = device
         self._env = ManagerBasedRlEnv(cfg=cfg, device=resolved_device, render_mode=render_mode)
-        if sitstand_reward_version in (2, 3, 4, 5):
+        if sitstand_reward_version in (2, 3, 4, 5, 6, 7, 8):
             term = self._env.action_manager.get_term("joint_pos")
             limits = self._env.scene["robot"].data.joint_pos_limits[:, term.target_ids]
             term._clip.copy_(limits)

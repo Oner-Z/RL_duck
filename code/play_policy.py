@@ -111,6 +111,8 @@ def main() -> None:
     # 顺序与 rollout 一致：先对齐课程表，再 reset。
     align_curriculum(env, iteration, settings)
     if args.sitstand_demo:
+        from sitstand import override_sitstand_command
+
         sim = env.unwrapped
         sim.event_manager.get_term_cfg("set_ground_state").params.update(
             sitting_prob=0., standing_prob=1.)
@@ -127,9 +129,7 @@ def main() -> None:
             if args.sitstand_demo:
                 t = sim.episode_length_buf * sim.step_dt
                 command.time_left.fill_(20.)
-                command.vel_command_b[:, 0] = ((t >= 2.) & (t < 6.5)).float()
-                obs = obs.clone()
-                obs[:, 48:51] = command.command
+                obs = override_sitstand_command(obs, command, (t >= 2.) & (t < 6.5))
             actions = model.act_inference(obs)
             return assist(actions) if assist else actions
 

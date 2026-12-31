@@ -17,9 +17,12 @@ from model import ActorCritic
 from rollout import align_curriculum
 
 
-@pytest.mark.parametrize(("resume_version", "head_clear"), [(None, False), (4, False), (None, True), (5, False)])
+@pytest.mark.parametrize(("resume_version", "selected"), [
+    (None, None), (4, None), (None, 5), (5, None), (None, 6), (6, None),
+    (None, 7), (7, None), (7, 8), (8, None), (8, 8),
+])
 def test_sitstand_ppo_preserves_selected_reward_profile(
-    tmp_path, monkeypatch, resume_version, head_clear,
+    tmp_path, monkeypatch, resume_version, selected,
 ):
     """比较交给仿真器的实际配置，避免新训练再次覆盖官方奖励与课程表。"""
     import env
@@ -43,7 +46,21 @@ def test_sitstand_ppo_preserves_selected_reward_profile(
         pass
 
     def check_config(cfg, **kwargs):
-        if head_clear or resume_version == 5:
+        if (selected or resume_version) in (7, 8):
+            import sitstand
+
+            recovery = (selected or resume_version) == 8
+            assert ("start_balance" in cfg.rewards) == recovery
+            assert isinstance(cfg.commands["twist"], sitstand.SitStandPhasesCfg)
+            assert cfg.rewards["posture_composite"].params["phased"]
+            for key in ("actor", "critic"):
+                assert cfg.observations[key].terms["body_command"].func == sitstand.sitstand_reference_obs
+        elif (selected or resume_version) == 6:
+            assert "sustained_fall" in cfg.terminations
+            assert "fall_end" in cfg.rewards
+            assert "posture_height" not in cfg.rewards
+            assert cfg.rewards["posture_composite"].func.__name__ == "sitstand_endpoint"
+        elif (selected or resume_version) == 5:
             assert "head_floor" in cfg.rewards
             assert "joint_target_excess" in cfg.rewards
             assert "posture_composite" in cfg.rewards
@@ -65,7 +82,30 @@ def test_sitstand_ppo_preserves_selected_reward_profile(
         ppo.run_training(
             run_name="sitstand", num_envs=4, max_iterations=2, num_steps_per_env=24,
             save_interval=1, device="cpu", checkpoint_dir=tmp_path, resume=source,
-            sitstand_head_clear=head_clear,
+            sitstand_head_clear=selected == 5, sitstand_balanced=selected == 6,
+            sitstand_phased=selected == 7, sitstand_recovery=selected == 8,
+        )
+
+
+@pytest.mark.parametrize("version", [None, 1, 5, 6])
+def test_recovery_requires_phased_checkpoint(tmp_path, monkeypatch, version):
+    import env
+
+    monkeypatch.setattr(ppo, "TASK", env.SITSTAND_TASK)
+    source = None
+    if version is not None:
+        source = tmp_path / "model_1.pt"
+        settings = {
+            "task": ppo.TASK, "sitstand_reward_version": version, "env_steps": 24,
+            "num_steps_per_env": 24, "num_learning_epochs": 5, "num_mini_batches": 4,
+            "gamma": 0.99, "lam": 0.95,
+        }
+        torch.save({"iteration": 1, "training_settings": settings}, source)
+    with pytest.raises(ValueError, match="--resume 指定 v7 或 v8"):
+        ppo.run_training(
+            run_name="sitstand", num_envs=4, max_iterations=2, num_steps_per_env=24,
+            save_interval=1, device="cpu", checkpoint_dir=tmp_path, resume=source,
+            sitstand_recovery=True,
         )
 
 

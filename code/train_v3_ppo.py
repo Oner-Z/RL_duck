@@ -28,6 +28,7 @@ from env import (
     task_symmetry_cfg,
 )
 from model import ActorCritic, compute_gae
+from sitstand import init_sitstand_keyframes, init_sitstand_phases
 
 
 def default_checkpoint_root(run_name: str) -> Path:
@@ -442,7 +443,7 @@ class DuckLightningPPO(L.LightningModule):
         self.value_loss_coef = 1.0
         self.use_clipped_value_loss = True
         self.clip_param = 0.2
-        self.entropy_coef = 0.0015 if training_settings.get("sitstand_reward_version") in (2, 3, 4, 5) else 0.01
+        self.entropy_coef = 0.0015 if training_settings.get("sitstand_reward_version") in (2, 3, 4, 5, 6, 7, 8) else 0.01
         self.learning_rate = 1.0e-3
         self.desired_kl = 0.01
         self.latest_lr = self.learning_rate
@@ -671,7 +672,8 @@ class DuckLightningPPO(L.LightningModule):
 
 def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_interval, device,
                  seed=1, checkpoint_dir=None, wandb_project="rl_duck", wandb_mode="offline",
-                 resume=None, sitstand_head_clear=False):
+                 resume=None, sitstand_head_clear=False, sitstand_balanced=False,
+                 sitstand_phased=False, sitstand_recovery=False):
     """起一次完整训练：建环境、建模型、交给 Trainer 跑完。
 
     Args:
@@ -687,6 +689,9 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         wandb_mode: W&B 模式，离线跑改成 offline 即可。
         resume: 本仓 PPO checkpoint 路径；恢复网络、归一化、Adam 与课程表进度。
         sitstand_head_clear: 新坐站实验启用 v5，续训只允许恢复相同版本。
+        sitstand_balanced: 新坐站实验启用 v6，使用关节目标初始化和终点支撑奖励。
+        sitstand_phased: 新坐站实验启用 v7，过渡和保持分别计分。
+        sitstand_recovery: 从 v7 继续训练 v8，提高站姿开场回正的练习比重。
 
     Returns:
         最后一次存盘的 checkpoint 路径。
@@ -744,14 +749,26 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
 
     torch.manual_seed(seed)
     options = {}
-    if sitstand_head_clear and TASK != SITSTAND_TASK:
-        raise ValueError("--sitstand-head-clear 仅适用于坐站任务")
+    versions = [v for v, enabled in ((5, sitstand_head_clear), (6, sitstand_balanced),
+                                    (7, sitstand_phased), (8, sitstand_recovery)) if enabled]
+    if len(versions) > 1:
+        raise ValueError("一次只能选择一种坐站奖励")
+    selected = versions[0] if versions else None
+    if selected and TASK != SITSTAND_TASK:
+        raise ValueError("坐站奖励选项仅适用于坐站任务")
+    if sitstand_recovery and (
+        resume_data is None or previous.get("sitstand_reward_version") not in (7, 8)
+    ):
+        raise ValueError("--sitstand-recovery 需要通过 --resume 指定 v7 或 v8 权重")
     if TASK == SITSTAND_TASK:
-        version = 5 if sitstand_head_clear else 1
+        version = selected or 1
         if resume_data is not None:
             version = previous.get("sitstand_reward_version", 1)
-            if sitstand_head_clear and version != 5:
-                raise ValueError("不能把旧版续训当作 v5，请使用新目录从头训练")
+            if sitstand_recovery and version == 7:
+                print("保留 v7 权重和优化器，进入 v8 后仰回正训练。", flush=True)
+                version = 8
+            elif selected and version != selected:
+                raise ValueError(f"不能把其他版本续训当作 v{selected}，请使用新目录从头训练")
         options.update(sitstand_reward_version=version, sitstand_training=True)
         print(f"坐站奖励版本 v{version}", flush=True)
     env = DuckEnv(num_envs=num_envs, device=device, seed=seed, **options)
@@ -760,12 +777,21 @@ def run_training(run_name, num_envs, max_iterations, num_steps_per_env, save_int
         env.set_curriculum_step(resume_env_steps)
     env.reset()
     policy = ActorCritic(obs_dim=env.obs_dim, critic_obs_dim=env.critic_obs_dim, action_dim=env.action_dim)
-    if options.get("sitstand_reward_version") in (2, 3, 4, 5):
-        noise = {2: 0.24, 3: 0.14, 4: 0.20, 5: 0.24}[options["sitstand_reward_version"]]
+    if options.get("sitstand_reward_version") in (2, 3, 4, 5, 6, 7, 8):
+        noise = {2: 0.24, 3: 0.14, 4: 0.20, 5: 0.24, 6: 0.10, 7: 0.08, 8: 0.08}[options["sitstand_reward_version"]]
         with torch.no_grad():
             policy.std.fill_(noise)
         env.training_metadata["init_noise_std"] = noise
     policy.to(env.device)
+    if options.get("sitstand_reward_version") in (7, 8):
+        env.training_metadata["actor_initialization"] = "sitstand_phases"
+        policy.fixed_actor_tail = 6
+        if resume_data is None:
+            init_sitstand_phases(policy, num_envs)
+    if options.get("sitstand_reward_version") == 6:
+        env.training_metadata["actor_initialization"] = "sitstand_keyframes"
+        if resume_data is None:
+            init_sitstand_keyframes(policy, env.unwrapped)
     if resume_data is not None:
         # state_dict 也包含 running normalization，不只 actor/critic 的网络权重。
         policy.load_state_dict(resume_data["actor_critic"])
@@ -824,11 +850,20 @@ def main():
     parser.add_argument("--resume", type=Path, help="从已有 PPO model_*.pt 继续训练")
     parser.add_argument("--sitstand-head-clear", action="store_true",
                         help="坐站 v5，头部触地时扣分并取消姿态正奖励")
+    parser.add_argument("--sitstand-balanced", action="store_true",
+                        help="坐站 v6，练习双向转换，要求头离地和双脚站稳")
+    parser.add_argument("--sitstand-phased", action="store_true",
+                        help="坐站 v7，分阶段奖励重心转移和站稳")
+    parser.add_argument("--sitstand-recovery", action="store_true",
+                        help="从 v7 权重继续训练站姿开场与后仰回正，保存为 v8")
     args = parser.parse_args()
     checkpoint = run_training(
         checkpoint_dir=args.save_dir,
         resume=args.resume,
         sitstand_head_clear=args.sitstand_head_clear,
+        sitstand_balanced=args.sitstand_balanced,
+        sitstand_phased=args.sitstand_phased,
+        sitstand_recovery=args.sitstand_recovery,
         run_name=f"{task_slug()}-ppo",
         num_envs=NUM_ENVS,
         seed=SEED,

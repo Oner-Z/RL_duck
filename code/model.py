@@ -59,6 +59,7 @@ class ActorCritic(nn.Module):
         super().__init__()
         self.action_dim = action_dim
         self.normalizer_epsilon = 1.0e-2
+        self.fixed_actor_tail = 0
         self.register_buffer("actor_mean", torch.zeros(obs_dim))
         self.register_buffer("actor_var", torch.ones(obs_dim))
         self.register_buffer("actor_count", torch.tensor(0.0))
@@ -104,6 +105,11 @@ class ActorCritic(nn.Module):
         self.actor_mean, self.actor_var, self.actor_count = self._update_stats(
             obs, self.actor_mean, self.actor_var, self.actor_count
         )
+
+        # 已按关节角标定的参考通道保持固定尺度，避免首批静态样本导致除数过小。
+        if self.fixed_actor_tail:
+            self.actor_mean[-self.fixed_actor_tail:].zero_()
+            self.actor_var[-self.fixed_actor_tail:].fill_(1.0)
 
     @torch.no_grad()
     def update_critic_normalizer(self, obs):

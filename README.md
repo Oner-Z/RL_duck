@@ -18,10 +18,12 @@ UV_PROJECT_ENVIRONMENT=.venv uv sync --locked
 
 ```bash
 RL_DUCK_TASK=Mjlab-SitStand-Flat-MicroDuck RL_DUCK_NUM_ENVS=4096 \
-  RL_DUCK_MAX_ITERATIONS=3000 ./run.sh train dataset/experiments/sitstand-v5 --sitstand-head-clear
+  RL_DUCK_MAX_ITERATIONS=3000 RL_DUCK_SAVE_INTERVAL=200 \
+  ./run.sh train dataset/experiments/sitstand-v7 --sitstand-phased
+./play.sh dataset/experiments/sitstand-v7/model_3000.pt --sitstand-demo
 ```
 
-上面的 v5 配置会在头部触地时撤掉姿态正分并扣分。去掉 `--sitstand-head-clear` 可复现官方奖励基线。用[坐站循环评测](docs/坐站训练与评测.md#测试和录制)检查完整动作和触地情况。单独运行 `./play.sh --sitstand-demo` 会读取官方 ONNX，查看自训效果时需同时传入自己的 .pt 路径。
+v7 将起身过渡和双脚站稳分开计分。头部触地时撤掉姿态正分并扣分。可从 v7 权重[续训后仰回正](docs/坐站训练与评测.md#后仰回正续训v8)，再用[坐站循环评测](docs/坐站训练与评测.md#测试和录制)检查头部触地和起身后能否持续站立。去掉 `--sitstand-phased` 并更换训练目录可复现官方奖励基线。单独运行 `./play.sh --sitstand-demo` 会读取官方 ONNX，播放自训模型时请传入对应的 `.pt` 文件。
 
 ### 训练一个行走策略
 

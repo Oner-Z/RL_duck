@@ -8,8 +8,63 @@ from pathlib import Path
 import torch
 from env import DuckEnv, microduck_mdp
 from rollout import _recorded_frame, align_curriculum, load_policy
+from sitstand import override_sitstand_command
 
 TASK = "Mjlab-SitStand-Flat-MicroDuck"
+
+
+def posture_errors(sim, goal, legs):
+    robot = sim.scene["robot"]
+    data = robot.data
+    height = data.root_link_pos_w[:, 2] - sim.scene.terrain.env_origins[:, 2]
+    quat = data.root_link_quat_w
+    tilt = (1 - 2 * quat[:, 1:3].square().sum(-1)).clamp(-1, 1).acos().rad2deg()
+    joints = microduck_mdp._servo_joint_pos(sim, robot)
+    error = (joints[:, legs] - goal).square().mean(-1).sqrt()
+    return height, tilt, error, joints
+
+
+def within_target(height, goal_height, tilt, error):
+    return ((height - goal_height).abs() <= 0.015) & (tilt <= 20.0) & (error <= 0.35)
+
+
+def check_standing(env, model, obs, stand, cfg, steps, clear_cycle, writer=None):
+    """从刚站起的物理状态继续，不能用重新生成的站姿代替持续平衡。"""
+    sim = env.unwrapped
+    legs = cfg["joint_indices"]
+    target = stand[:, legs]
+    start = sim.scene["robot"].data.root_link_pos_w[:, :2].clone()
+    held = torch.ones_like(clear_cycle)
+    contact = torch.zeros_like(held)
+    support = torch.zeros_like(held, dtype=torch.long)
+    drift = torch.zeros_like(start[:, 0])
+    peak_tilt = torch.zeros_like(drift)
+    for _ in range(steps):
+        obs, _, _, done, _ = env.step(model.act_inference(obs))
+        height, tilt, error, _ = posture_errors(sim, target, legs)
+        held &= ~done & within_target(height, cfg["stand_z"], tilt, error)
+        contact |= microduck_mdp._sensor_any_contact(sim, "head_floor")
+        feet = sim.scene.sensors["feet_ground_contact"].data.found.flatten(1)
+        support += (feet > 0).all(1)
+        xy = sim.scene["robot"].data.root_link_pos_w[:, :2]
+        drift = torch.maximum(drift, (xy - start).norm(dim=1))
+        peak_tilt = torch.maximum(peak_tilt, tilt)
+        if writer is not None:
+            writer.add_image(_recorded_frame(env.render()))
+    stable = clear_cycle & held & ~contact
+    return {
+        "seconds": steps * sim.step_dt,
+        "clear_cycles_and_still_standing": int(stable.sum()),
+        "clear_cycles_and_standing_with_95pct_double_support": int(
+            (stable & (support >= steps * 0.95)).sum()
+        ),
+        "head_contact_any": int(contact.sum()),
+        "stable_median_double_support_fraction": (
+            float(support[stable].float().median()) / steps if stable.any() else None
+        ),
+        "stable_median_peak_xy_drift_m": float(drift[stable].median()) if stable.any() else None,
+        "stable_median_peak_tilt_deg": float(peak_tilt[stable].median()) if stable.any() else None,
+    }
 
 
 @torch.no_grad()
@@ -18,6 +73,9 @@ def evaluate(args):
     if settings.get("task") != TASK:
         raise ValueError("需要平地 SitStand 权重")
     n = 1 if args.video else args.num_envs
+    stand_seconds = getattr(args, "stand_seconds", 0)
+    if stand_seconds < 0:
+        raise ValueError("--stand-seconds 不能为负")
     view = (
         {
             "render_mode": "rgb_array",
@@ -45,8 +103,13 @@ def evaluate(args):
         stack.callback(env.close)
         sim = env.unwrapped
         step = align_curriculum(env, iteration, settings)
+        if getattr(args, "full_curriculum", False):
+            step = max(step, 72000)
+            env.set_curriculum_step(step)
         hz = round(1 / sim.step_dt)
         assert hz == 50
+        if stand_seconds:
+            sim.cfg.episode_length_s = 12.0 + stand_seconds
         assert env.episode_steps > 550
         if not args.perturbed:
             curriculum = sim.curriculum_manager
@@ -56,7 +119,7 @@ def evaluate(args):
             curriculum.get_term_cfg("head_pose_range").params["range_stages"] = [
                 {"step": 0, "ranges": ((0.0, 0.0),) * 4}
             ]
-        if args.video:
+        if args.video or stand_seconds:
             sim.event_manager.get_term_cfg("set_ground_state").params.update(
                 sitting_prob=0.0, standing_prob=1.0
             )
@@ -76,6 +139,9 @@ def evaluate(args):
         for i, angle in cfg["sit_overrides"].items():
             sit[:, i] = angle
         initial = (data.root_link_pos_w[:, 2] - ground) < 0.09
+        if stand_seconds:
+            assert not initial.any()
+        writer = None
         if args.video:
             import imageio_ffmpeg
             import mediapy as media
@@ -90,15 +156,11 @@ def evaluate(args):
             camera.lookat[:] = [x, y, float(ground[0]) + 0.116]
             camera.azimuth = float(data.heading_w[0].rad2deg()) + 126
         cmd = sim.command_manager.get_term("twist")
-        cmd.time_left.fill_(20.0)
+        cmd.time_left.fill_(20.0 + stand_seconds)
         done_any = torch.zeros_like(initial)
         held, measures, contacts, necks, requested = [], [], [], [], []
         for flag, duration in ((initial, 100), (~initial, 225), (initial, 225)):
-            cmd.vel_command_b[:, 0].copy_(flag)
-            # The observation from the last physics step is cached. Only the
-            # command changes here, without moving sensor delay buffers.
-            obs = obs.clone()
-            obs[:, 48:51] = cmd.command
+            obs = override_sitstand_command(obs, cmd, flag)
             goal_height = torch.where(flag, cfg["sit_z"], cfg["stand_z"])
             goal = torch.where(flag[:, None], sit, stand)[:, legs]
             window = []
@@ -113,18 +175,14 @@ def evaluate(args):
                 if args.video:
                     writer.add_image(_recorded_frame(env.render()))
                 if t >= duration - 25:
-                    height = data.root_link_pos_w[:, 2] - ground
-                    quat = data.root_link_quat_w
-                    tilt = (1 - 2 * quat[:, 1:3].square().sum(-1)).clamp(-1, 1).acos().rad2deg()
-                    joints = microduck_mdp._servo_joint_pos(sim, robot)
-                    error = (joints[:, legs] - goal).square().mean(-1).sqrt()
+                    height, tilt, error, joints = posture_errors(sim, goal, legs)
                     knee = joints[:, [3, 12]].abs().mean(-1)
                     window.append(torch.stack([height, tilt, error, knee], dim=1))
             assert torch.equal(cmd.command[~done_any, 0], flag[~done_any].float())
             if not args.perturbed:
                 assert not sim.command_manager.get_command("head_pose").any()
             height, tilt, error, knee = torch.stack(window).unbind(-1)
-            valid = ((height - goal_height).abs() <= 0.015) & (tilt <= 20.0) & (error <= 0.35)
+            valid = within_target(height, goal_height, tilt, error)
             held.append(valid.all(0) & ~done_any)
             contacts.append(torch.stack(touches, 1))
             necks.append((joints - stand)[:, 5:9])
@@ -188,6 +246,10 @@ def evaluate(args):
                 "median_leg_rmse_rad": float(stats[:, 2].median()),
                 "median_abs_knee_rad": float(stats[:, 3].median()),
             }
+        if stand_seconds:
+            result["extended_stand"] = check_standing(
+                env, model, obs, stand, cfg, stand_seconds * hz, cycle & clear, writer
+            )
         return result
 
 
@@ -197,6 +259,12 @@ if __name__ == "__main__":
     parser.add_argument("--num-envs", type=int, default=128)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--perturbed", action="store_true")
+    parser.add_argument(
+        "--stand-seconds", type=int, default=0, help="固定站姿开场，站→坐→站之后额外连续站立的秒数"
+    )
+    parser.add_argument(
+        "--full-curriculum", action="store_true", help="对早期权重也使用至少第 72000 步的随机化难度"
+    )
     parser.add_argument("--video", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
